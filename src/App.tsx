@@ -36,6 +36,7 @@ import type {
 } from './types.ts';
 import { audioManager } from './utils/audioManager.ts';
 import { looksLikeTikTokUrl } from './utils/format.ts';
+import { readJsonResponse } from './utils/json.ts';
 import {
   clearAllLocalCache,
   DEFAULT_PREFERENCES,
@@ -434,7 +435,7 @@ export default function App() {
       try {
         const res = await fetch('/api/recordings');
         if (!res.ok) return;
-        const data = (await res.json()) as {
+        const data = await readJsonResponse<{
           recordings?: LiveRecordingRecord[];
           trash?: LiveRecordingRecord[];
           active?: LiveRecordingRecord[];
@@ -454,7 +455,7 @@ export default function App() {
             recordingCount: number;
           }>;
           notifications?: RecordingNotificationItem[];
-        };
+        }>(res);
 
         if (Array.isArray(data.recordings)) setRecordings(data.recordings);
         if (Array.isArray(data.trash)) setTrashRecordings(data.trash);
@@ -567,7 +568,7 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/status', { credentials: 'include' });
       if (!res.ok) return;
-      const data = (await res.json()) as TikTokAuthStatus;
+      const data = await readJsonResponse<TikTokAuthStatus>(res);
       setAuthStatus(data);
     } catch {
       // silent transient failure
@@ -1035,7 +1036,7 @@ export default function App() {
             interestHint,
           }),
         });
-        const data = (await res.json()) as Partial<SearchResponsePayload> & { error?: string };
+        const data = await readJsonResponse<Partial<SearchResponsePayload> & { error?: string }>(res);
         if (!res.ok) throw new Error(data.error || 'Akış yüklenemedi.');
 
         const incoming = data.results ?? [];
@@ -1095,7 +1096,7 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: targetQuery }),
           });
-          const data = (await res.json()) as { video?: TikTokVideoItem; error?: string };
+          const data = await readJsonResponse<{ video?: TikTokVideoItem; error?: string }>(res);
           if (!res.ok || !data.video) {
             throw new Error(data.error || 'Video bağlantısı doğrulanamadı.');
           }
@@ -1142,7 +1143,7 @@ export default function App() {
             strictRelevance: targetStrict,
           }),
         });
-        const data = (await res.json()) as Partial<SearchResponsePayload> & { error?: string };
+        const data = await readJsonResponse<Partial<SearchResponsePayload> & { error?: string }>(res);
         if (!res.ok) throw new Error(data.error || 'Arama sırasında bir hata oluştu.');
 
         const incoming = data.results ?? [];
@@ -1189,7 +1190,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query: target }),
         });
-        const data = (await res.json()) as { users?: TikTokUserProfile[]; error?: string };
+        const data = await readJsonResponse<{ users?: TikTokUserProfile[]; error?: string }>(res);
         if (!res.ok) throw new Error(data.error || 'Kullanıcı araması başarısız oldu.');
         const users = data.users ?? [];
         setUserSearchResults(users);

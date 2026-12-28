@@ -1,0 +1,24 @@
+{
+  "headers": [
+    {
+      "source": "/tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt",
+      "headers": [
+        { "key": "Content-Type", "value": "text/plain; charset=utf-8" },
+        { "key": "Cache-Control", "value": "no-store" }
+      ]
+    }
+  ],
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/auth/callback", "destination": "/api/index" },
+    { "source": "/auth/callback/", "destination": "/api/index" },
+    { "source": "/terms", "destination": "/api/index" },
+    { "source": "/terms/", "destination": "/api/index" },
+    { "source": "/privacy", "destination": "/api/index" },
+    { "source": "/privacy/", "destination": "/api/index" },
+    {
+      "source": "/((?!api/|auth/|terms(?:/|$)|privacy(?:/|$)|tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T\\.txt$|.*\\..*).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

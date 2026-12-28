@@ -1266,6 +1266,9 @@ async function startServer() {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
+      app.use('/api', (_req: Request, res: Response) => {
+        res.status(404).json({ error: 'API uç noktası bulunamadı.' });
+      });
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));
       });
