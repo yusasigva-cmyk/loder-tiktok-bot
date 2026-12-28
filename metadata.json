@@ -1,0 +1,6 @@
+{
+  "name": "TikTok Smart Search AI",
+  "description": "Yapay zeka destekli profesyonel TikTok video kesif ve anlam odakli arama platformu. Resmi oEmbed dogrulamasi ve uygulama ici 9:16 video on izleme.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
