@@ -6,6 +6,13 @@
         { "key": "Content-Type", "value": "text/plain; charset=utf-8" },
         { "key": "Cache-Control", "value": "no-store" }
       ]
+    },
+    {
+      "source": "/tiktokCmv2LSnGsavRw52H85kpX2LKcvyEE78V.txt",
+      "headers": [
+        { "key": "Content-Type", "value": "text/plain; charset=utf-8" },
+        { "key": "Cache-Control", "value": "no-store" }
+      ]
     }
   ],
   "rewrites": [
@@ -17,7 +24,7 @@
     { "source": "/privacy", "destination": "/api/index" },
     { "source": "/privacy/", "destination": "/api/index" },
     {
-      "source": "/((?!api/|auth/|terms(?:/|$)|privacy(?:/|$)|tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T\\.txt$|.*\\..*).*)",
+      "source": "/((?!api/|auth/|terms(?:/|$)|privacy(?:/|$)|tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T\\.txt$|tiktokCmv2LSnGsavRw52H85kpX2LKcvyEE78V\\.txt$|.*\\..*).*)",
       "destination": "/index.html"
     }
   ]

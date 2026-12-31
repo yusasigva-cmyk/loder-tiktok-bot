@@ -11,8 +11,19 @@ const require = createRequire(import.meta.url);
 const TIKTOK_AUTHORIZE_URL = 'https://www.tiktok.com/v2/auth/authorize/';
 const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/';
 const TIKTOK_REVOKE_URL = 'https://open.tiktokapis.com/v2/oauth/revoke/';
-const TIKTOK_USER_INFO_URL =
-  'https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,avatar_url,display_name,username,bio_description,profile_deep_link,is_verified,follower_count,following_count,likes_count,video_count';
+const TIKTOK_USER_INFO_BASE_URL = 'https://open.tiktokapis.com/v2/user/info/';
+
+export function buildUserInfoUrl(scopes: string[]): string {
+  const scopeSet = new Set(scopes.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const fields = ['open_id', 'union_id', 'avatar_url', 'display_name'];
+  if (scopeSet.has('user.info.profile')) {
+    fields.push('username', 'bio_description', 'profile_deep_link', 'is_verified');
+  }
+  if (scopeSet.has('user.info.stats')) {
+    fields.push('follower_count', 'following_count', 'likes_count', 'video_count');
+  }
+  return `${TIKTOK_USER_INFO_BASE_URL}?fields=${fields.join(',')}`;
+}
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_PENDING_STATES = 1000;
@@ -25,6 +36,7 @@ export const SESSION_COOKIE_NAME = 'oauth_session';
 interface PendingStateEntry {
   nonceHash: string;
   codeVerifier: string;
+  returnOrigin: string;
   expiresAt: number;
 }
 
@@ -134,22 +146,87 @@ function getOAuthDb(): SqliteDatabase | null {
   }
 }
 
+const DEFAULT_RENDER_BACKEND_URL = 'https://loder-tiktok-bot.onrender.com';
+const DEFAULT_VERCEL_FRONTEND_URL = 'https://loder-tiktok-bot.vercel.app';
+const LEGACY_CLOUD_RUN_HOST_RE = /^ais-(?:dev|pre)-[^/]+\.run\.app$/i;
+
+function normalizeHttpUrl(raw: string | undefined): string | null {
+  const cleaned = (raw || '').trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned || cleaned === '*') return null;
+  const candidate = /^https?:\/\//i.test(cleaned)
+    ? cleaned
+    : /^[a-z0-9.-]+\.[a-z]{2,}(?:\/.*)?$/i.test(cleaned)
+    ? `https://${cleaned}`
+    : '';
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (LEGACY_CLOUD_RUN_HOST_RE.test(parsed.hostname)) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
-  return raw.replace(/\/+$/, '');
+  return normalizeHttpUrl(process.env['APP_URL']) || DEFAULT_RENDER_BACKEND_URL;
 }
 
 export function getExpectedOrigin(): string {
   try {
     return new URL(getAppUrl()).origin;
   } catch {
-    return 'http://localhost:3000';
+    return DEFAULT_RENDER_BACKEND_URL;
   }
+}
+
+function normalizeOrigin(raw: string | undefined): string | null {
+  const url = normalizeHttpUrl(raw);
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getFrontendUrl(): string {
+  return normalizeHttpUrl(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
+}
+
+export function getFrontendOrigin(): string {
+  return normalizeOrigin(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
+}
+
+export function getAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const appOrigin = normalizeOrigin(getAppUrl());
+  if (appOrigin) allowed.add(appOrigin);
+
+  const frontendOrigin = getFrontendOrigin();
+  if (frontendOrigin) allowed.add(frontendOrigin);
+
+  // Always include the production Vercel + Render origins
+  allowed.add(DEFAULT_RENDER_BACKEND_URL);
+  allowed.add(DEFAULT_VERCEL_FRONTEND_URL);
+
+  const extraRaw = (process.env['ALLOWED_ORIGINS'] || '').trim();
+  if (extraRaw) {
+    for (const part of extraRaw.split(',')) {
+      const origin = normalizeOrigin(part);
+      if (origin) allowed.add(origin);
+    }
+  }
+  return allowed;
 }
 
 export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
   if (!originHeader) return false;
-  return originHeader === getExpectedOrigin();
+  const normalized = normalizeOrigin(originHeader);
+  if (!normalized) return false;
+  return getAllowedOrigins().has(normalized);
 }
 
 export function getRedirectUri(callbackPath = '/auth/callback'): string {
@@ -159,9 +236,7 @@ export function getRedirectUri(callbackPath = '/auth/callback'): string {
 export function getOAuthConfig() {
   const clientKey = (process.env['TIKTOK_CLIENT_KEY'] || '').trim();
   const clientSecret = (process.env['TIKTOK_CLIENT_SECRET'] || '').trim();
-  const scopesRaw = (
-    process.env['TIKTOK_OAUTH_SCOPES'] || 'user.info.basic,user.info.profile,user.info.stats'
-  ).trim();
+  const scopesRaw = (process.env['TIKTOK_OAUTH_SCOPES'] || 'user.info.basic').trim();
   const scopes = scopesRaw
     .split(/[,\s]+/)
     .map((s) => s.trim())
@@ -189,7 +264,7 @@ function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
   return { codeVerifier, codeChallenge };
 }
 
-export function createOAuthStateAndPkce(): {
+export function createOAuthStateAndPkce(returnOrigin?: string): {
   state: string;
   nonce: string;
   codeChallenge: string;
@@ -203,12 +278,17 @@ export function createOAuthStateAndPkce(): {
     if (!oldest) break;
     pendingStates.delete(oldest);
   }
+  const safeReturnOrigin =
+    returnOrigin && isAllowedRequestOrigin(returnOrigin)
+      ? normalizeOrigin(returnOrigin) || getFrontendOrigin()
+      : getFrontendOrigin();
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
   const { codeVerifier, codeChallenge } = createPkcePair();
   pendingStates.set(state, {
     nonceHash: sha256Hex(nonce),
     codeVerifier,
+    returnOrigin: safeReturnOrigin,
     expiresAt: now + STATE_TTL_MS,
   });
   return { state, nonce, codeChallenge };
@@ -217,7 +297,7 @@ export function createOAuthStateAndPkce(): {
 export function consumeOAuthStateAndPkce(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-): { valid: true; codeVerifier: string } | { valid: false } {
+): { valid: true; codeVerifier: string; returnOrigin: string } | { valid: false } {
   if (!incomingState || !cookieNonce) return { valid: false };
   const entry = pendingStates.get(incomingState);
   if (!entry) return { valid: false };
@@ -232,7 +312,7 @@ export function consumeOAuthStateAndPkce(
   ) {
     return { valid: false };
   }
-  return { valid: true, codeVerifier: entry.codeVerifier };
+  return { valid: true, codeVerifier: entry.codeVerifier, returnOrigin: entry.returnOrigin };
 }
 
 function saveSession(data: StoredSessionData): void {
@@ -392,10 +472,11 @@ function mapTikTokUser(raw: Record<string, unknown>, fallbackOpenId: string): Ti
 
 async function fetchTikTokAuthorizedUser(
   accessToken: string,
-  fallbackOpenId: string
+  fallbackOpenId: string,
+  scopes: string[] = ['user.info.basic']
 ): Promise<{ ok: true; user: TikTokConnectedUser } | { ok: false; error: string }> {
   try {
-    const resp = await fetch(TIKTOK_USER_INFO_URL, {
+    const resp = await fetch(buildUserInfoUrl(scopes), {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -480,11 +561,22 @@ async function refreshSessionTokens(session: StoredSessionData): Promise<StoredS
   }
 }
 
-export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): string {
+export function renderOAuthCallbackHtml(
+  success: boolean,
+  errorMessage?: string,
+  returnOrigin?: string
+): string {
   const payload = success
     ? { type: 'OAUTH_AUTH_SUCCESS' }
     : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'TikTok doğrulaması başarısız oldu.' };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeTargetOrigin =
+    returnOrigin && isAllowedRequestOrigin(returnOrigin)
+      ? normalizeOrigin(returnOrigin) || getFrontendOrigin()
+      : getFrontendOrigin();
+  const safeTargetOriginJson = JSON.stringify(safeTargetOrigin).replace(/</g, '\\u003c');
+  const fallbackHref = `${safeTargetOrigin}/?tiktok_auth=${success ? 'success' : 'error'}`;
+  const safeFallbackHrefJson = JSON.stringify(fallbackHref).replace(/</g, '\\u003c');
   const text = success
     ? 'TikTok hesabı başarıyla bağlandı. Bu pencere otomatik kapanacaktır.'
     : 'TikTok bağlantısı tamamlanamadı. Bu pencereyi kapatıp tekrar deneyebilirsiniz.';
@@ -499,11 +591,15 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
     <script>
       (function () {
         var msg = ${safeJson};
+        var targetOrigin = ${safeTargetOriginJson};
+        var fallbackHref = ${safeFallbackHrefJson};
         if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
+          try {
+            window.opener.postMessage(msg, targetOrigin || window.location.origin);
+          } catch (e) {}
           window.close();
         } else {
-          window.location.href = '/';
+          window.location.href = fallbackHref;
         }
       })();
     </script>
@@ -511,19 +607,29 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
 </html>`;
 }
 
-export function getAuthUrlHandler(_req: Request, res: Response): void {
-  const cfg = getOAuthConfig();
-  if (!cfg.configured) {
-    res.status(503).json({
-      error:
-        'TikTok OAuth kimlik bilgileri (TIKTOK_CLIENT_KEY ve TIKTOK_CLIENT_SECRET) sunucuda tanımlı değil.',
-      missingEnvVars: cfg.missingEnvVars,
-      redirectUri: cfg.redirectUri,
-    });
-    return;
+function resolveRequestOrigin(req: Request): string | undefined {
+  if (typeof req.headers.origin === 'string' && req.headers.origin) {
+    return req.headers.origin;
   }
+  if (typeof req.headers.referer === 'string' && req.headers.referer) {
+    try {
+      return new URL(req.headers.referer).origin;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
-  const { state, nonce, codeChallenge } = createOAuthStateAndPkce();
+function buildAuthorizeUrlForRequest(req: Request, res: Response): {
+  url: string;
+  redirectUri: string;
+  scopes: string[];
+} | null {
+  const cfg = getOAuthConfig();
+  if (!cfg.configured) return null;
+
+  const { state, nonce, codeChallenge } = createOAuthStateAndPkce(resolveRequestOrigin(req));
   res.cookie(STATE_COOKIE_NAME, nonce, {
     httpOnly: true,
     secure: true,
@@ -541,7 +647,33 @@ export function getAuthUrlHandler(_req: Request, res: Response): void {
   url.searchParams.set('code_challenge', codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
 
-  res.json({ url: url.toString(), redirectUri: cfg.redirectUri, scopes: cfg.scopes });
+  return { url: url.toString(), redirectUri: cfg.redirectUri, scopes: cfg.scopes };
+}
+
+export function getAuthUrlHandler(req: Request, res: Response): void {
+  const cfg = getOAuthConfig();
+  const payload = buildAuthorizeUrlForRequest(req, res);
+  if (!payload) {
+    res.status(503).json({
+      error:
+        'TikTok OAuth kimlik bilgileri (TIKTOK_CLIENT_KEY ve TIKTOK_CLIENT_SECRET) sunucuda tanımlı değil.',
+      missingEnvVars: cfg.missingEnvVars,
+      redirectUri: cfg.redirectUri,
+    });
+    return;
+  }
+  res.json(payload);
+}
+
+export function loginRedirectHandler(req: Request, res: Response): void {
+  const payload = buildAuthorizeUrlForRequest(req, res);
+  if (!payload) {
+    res
+      .status(503)
+      .send(renderOAuthCallbackHtml(false, 'Sunucuda TikTok OAuth anahtarları yapılandırılmamış.'));
+    return;
+  }
+  res.redirect(302, payload.url);
 }
 
 export async function oauthCallbackHandler(req: Request, res: Response): Promise<void> {
@@ -646,7 +778,11 @@ export async function oauthCallbackHandler(req: Request, res: Response): Promise
       ? tokenJson.scope.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
       : cfg.scopes;
 
-    const userRes = await fetchTikTokAuthorizedUser(tokenJson.access_token, tokenJson.open_id);
+    const userRes = await fetchTikTokAuthorizedUser(
+      tokenJson.access_token,
+      tokenJson.open_id,
+      grantedScopes
+    );
     const user: TikTokConnectedUser = userRes.ok
       ? userRes.user
       : mapTikTokUser({ open_id: tokenJson.open_id }, tokenJson.open_id);
@@ -676,12 +812,18 @@ export async function oauthCallbackHandler(req: Request, res: Response): Promise
       path: '/',
       maxAge: SESSION_TTL_MS,
     });
-    res.send(renderOAuthCallbackHtml(true));
+    res.send(renderOAuthCallbackHtml(true, undefined, check.returnOrigin));
   } catch (err) {
     console.error('TikTok OAuth callback error:', err);
     res
       .status(500)
-      .send(renderOAuthCallbackHtml(false, 'TikTok sunucusuyla iletişim sırasında hata oluştu.'));
+      .send(
+        renderOAuthCallbackHtml(
+          false,
+          'TikTok sunucusuyla iletişim sırasında hata oluştu.',
+          check.returnOrigin
+        )
+      );
   }
 }
 
@@ -785,13 +927,21 @@ export async function refreshAuthHandler(req: Request, res: Response): Promise<v
     if (refreshed) session = refreshed;
   }
 
-  const userRes = await fetchTikTokAuthorizedUser(session.accessToken, session.openId);
+  const userRes = await fetchTikTokAuthorizedUser(
+    session.accessToken,
+    session.openId,
+    session.scopes
+  );
   if (!userRes.ok) {
     // Try refresh once on token failure
     const refreshed = await refreshSessionTokens(session);
     if (refreshed) {
       session = refreshed;
-      const retry = await fetchTikTokAuthorizedUser(session.accessToken, session.openId);
+      const retry = await fetchTikTokAuthorizedUser(
+        session.accessToken,
+        session.openId,
+        session.scopes
+      );
       if (retry.ok) {
         session = { ...session, user: retry.user, updatedAtMs: Date.now() };
         saveSession(session);

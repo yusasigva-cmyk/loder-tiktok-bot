@@ -13,6 +13,7 @@ import {
   Star,
 } from 'lucide-react';
 import type { TikTokLiveStatus, TikTokUserProfile, TikTokVideoItem } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
 
 type CreatorSort = 'newest' | 'likes' | 'views' | 'comments';
@@ -59,7 +60,7 @@ export function CreatorProfileView({
     setProfileLoading(true);
     setProfileError(null);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(handle)}`);
+      const res = await fetch(apiUrl(`/api/users/${encodeURIComponent(handle)}`));
       const data = (await res.json()) as { profile?: TikTokUserProfile; error?: string };
       if (!res.ok || !data.profile) {
         throw new Error(data.error || `@${handle} profili yüklenemedi.`);
@@ -81,7 +82,7 @@ export function CreatorProfileView({
       }
 
       try {
-        const res = await fetch(`/api/users/${encodeURIComponent(handle)}/videos`, {
+        const res = await fetch(apiUrl(`/api/users/${encodeURIComponent(handle)}/videos`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -215,7 +216,7 @@ export function CreatorProfileView({
                 <div className="relative shrink-0">
                   {profile.avatarProxyUrl && !avatarFailed ? (
                     <img
-                      src={profile.avatarProxyUrl}
+                      src={apiUrl(profile.avatarProxyUrl)}
                       alt={profile.nickname}
                       referrerPolicy="no-referrer"
                       onError={() => setAvatarFailed(true)}
@@ -445,7 +446,7 @@ export function CreatorProfileView({
                       >
                         {video.thumbnailProxyUrl || video.thumbnailUrl ? (
                           <img
-                            src={video.thumbnailProxyUrl || video.thumbnailUrl || undefined}
+                            src={apiUrl(video.thumbnailProxyUrl || video.thumbnailUrl || '') || undefined}
                             alt={video.title}
                             referrerPolicy="no-referrer"
                             className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"

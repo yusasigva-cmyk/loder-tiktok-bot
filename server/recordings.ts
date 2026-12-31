@@ -25,6 +25,7 @@ import {
   getAutoRecordEnabledCreators,
   getDbNotifications,
   getRecordingRowById,
+  getRecordingsBySessionGroup,
   hasRecordedRoomKey,
   initRecorderDb,
   listDbFavoriteCreators,
@@ -35,6 +36,7 @@ import {
   removeDbFavoriteCreator,
   saveDbSettings,
   setDbCreatorAutoRecord,
+  setRecordingSessionGroup,
   syncLegacyAutoCreatorsList,
   updateDbCreatorLiveMeta,
   upsertDbFavoriteCreator,
@@ -56,8 +58,50 @@ const SEGMENTS_DIR = path.join(DATA_ROOT, 'segments');
 const THUMBS_DIR = path.join(DATA_ROOT, 'thumbs');
 const CHATS_DIR = path.join(DATA_ROOT, 'chats');
 
-const FFMPEG_BIN = '/usr/bin/ffmpeg';
-const FFPROBE_BIN = '/usr/bin/ffprobe';
+function resolveBinary(envVar: string | undefined, defaultPath: string, fallbackName: string): string {
+  const custom = (envVar || '').trim();
+  if (custom) return custom;
+  return fs.existsSync(defaultPath) ? defaultPath : fallbackName;
+}
+
+const FFMPEG_BIN = resolveBinary(process.env.FFMPEG_PATH, '/usr/bin/ffmpeg', 'ffmpeg');
+const FFPROBE_BIN = resolveBinary(process.env.FFPROBE_PATH, '/usr/bin/ffprobe', 'ffprobe');
+
+export function getRecorderHealthInfo(): {
+  ffmpegAvailable: boolean;
+  ffprobeAvailable: boolean;
+  dataRootWritable: boolean;
+} {
+  let ffmpegAvailable = false;
+  let ffprobeAvailable = false;
+  try {
+    ffmpegAvailable = fs.existsSync(FFMPEG_BIN) || !FFMPEG_BIN.includes(path.sep);
+    if (ffmpegAvailable && !FFMPEG_BIN.includes(path.sep)) {
+      const pathDirs = (process.env.PATH || '').split(path.delimiter);
+      ffmpegAvailable = pathDirs.some((d) => d && fs.existsSync(path.join(d, FFMPEG_BIN)));
+    }
+  } catch {
+    ffmpegAvailable = false;
+  }
+  try {
+    ffprobeAvailable = fs.existsSync(FFPROBE_BIN) || !FFPROBE_BIN.includes(path.sep);
+    if (ffprobeAvailable && !FFPROBE_BIN.includes(path.sep)) {
+      const pathDirs = (process.env.PATH || '').split(path.delimiter);
+      ffprobeAvailable = pathDirs.some((d) => d && fs.existsSync(path.join(d, FFPROBE_BIN)));
+    }
+  } catch {
+    ffprobeAvailable = false;
+  }
+  let dataRootWritable = false;
+  try {
+    ensureDirs();
+    fs.accessSync(DATA_ROOT, fs.constants.W_OK);
+    dataRootWritable = true;
+  } catch {
+    dataRootWritable = false;
+  }
+  return { ffmpegAvailable, ffprobeAvailable, dataRootWritable };
+}
 
 const RECORDING_ID_RE = /^rec_\d+_[a-z0-9]{6}$/;
 
@@ -78,6 +122,8 @@ interface ActiveSession {
   currentRunStartedMs: number | null;
   statusTimer: NodeJS.Timeout | null;
   roomPollTimer: NodeJS.Timeout | null;
+  reconnectTimer: NodeJS.Timeout | null;
+  lastDbPersistMs: number;
   chatAbort: AbortController | null;
   chatStream: fs.WriteStream | null;
   chatLineCount: number;
@@ -131,6 +177,24 @@ function getFileSizeSafe(p: string): number {
   } catch {
     return 0;
   }
+}
+
+function getSessionSegmentsOnDisk(id: string): string[] {
+  try {
+    return fs
+      .readdirSync(SEGMENTS_DIR)
+      .filter((f) => f.startsWith(`${id}_`) && f.endsWith('.ts'))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .map((f) => safeResolve(SEGMENTS_DIR, f));
+  } catch {
+    return [];
+  }
+}
+
+function getAllSessionSegments(session: ActiveSession): string[] {
+  const disk = getSessionSegmentsOnDisk(session.id);
+  if (disk.length > 0) return disk;
+  return session.segments;
 }
 
 function getSegmentsSize(segments: string[]): number {
@@ -191,8 +255,17 @@ export function updateRecordingSettings(partial: Partial<RecordingSettings>): Re
       typeof partial.autoRecordEnabled === 'boolean'
         ? partial.autoRecordEnabled
         : current.autoRecordEnabled,
-    maxDurationMinutes: clampNum(partial.maxDurationMinutes, 5, 720, current.maxDurationMinutes),
-    maxStorageMb: clampNum(partial.maxStorageMb, 256, 51200, current.maxStorageMb),
+    maxDurationMinutes:
+      partial.maxDurationMinutes === 0 || Number(partial.maxDurationMinutes) === 0
+        ? 0
+        : clampNum(partial.maxDurationMinutes, 0, 1440, current.maxDurationMinutes),
+    segmentChunkMinutes: clampNum(
+      partial.segmentChunkMinutes,
+      5,
+      120,
+      current.segmentChunkMinutes || 30
+    ),
+    maxStorageMb: clampNum(partial.maxStorageMb, 256, 102400, current.maxStorageMb),
     defaultQuality:
       typeof partial.defaultQuality === 'string' &&
       validQualities.includes(partial.defaultQuality as RecordingQualityPref)
@@ -303,7 +376,7 @@ export function getStorageStatus(): StorageStatusInfo {
 
   let activeBytes = 0;
   for (const s of activeSessions.values()) {
-    activeBytes += getSegmentsSize(s.segments);
+    activeBytes += getSegmentsSize(getAllSessionSegments(s));
   }
 
   const usedBytes = archiveBytes + trashBytes + activeBytes;
@@ -473,6 +546,9 @@ async function probeMediaFile(filePath: string): Promise<{
   vcodec: string | null;
   acodec: string | null;
   audioSampleRate: number | null;
+  videoBitrate: number | null;
+  audioBitrate: number | null;
+  audioChannels: number | null;
 }> {
   try {
     const { stdout } = await execFileAsync(
@@ -490,7 +566,7 @@ async function probeMediaFile(filePath: string): Promise<{
     );
 
     const parsed = JSON.parse(stdout) as {
-      format?: { duration?: string };
+      format?: { duration?: string; bit_rate?: string };
       streams?: Array<{
         codec_type?: string;
         codec_name?: string;
@@ -499,6 +575,8 @@ async function probeMediaFile(filePath: string): Promise<{
         r_frame_rate?: string;
         avg_frame_rate?: string;
         sample_rate?: string;
+        bit_rate?: string;
+        channels?: number;
       }>;
     };
 
@@ -526,6 +604,18 @@ async function probeMediaFile(filePath: string): Promise<{
     const durRaw = Number(parsed.format?.duration);
     const durationSec = Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw) : 0;
     const sampleRate = aStream?.sample_rate ? Number(aStream.sample_rate) : null;
+    const aBitrateRaw = aStream?.bit_rate ? Number(aStream.bit_rate) : NaN;
+    const audioBitrate = Number.isFinite(aBitrateRaw) && aBitrateRaw > 0 ? Math.round(aBitrateRaw) : null;
+    const vBitrateRaw = vStream?.bit_rate ? Number(vStream.bit_rate) : NaN;
+    const fmtBitrateRaw = parsed.format?.bit_rate ? Number(parsed.format.bit_rate) : NaN;
+    const videoBitrate =
+      Number.isFinite(vBitrateRaw) && vBitrateRaw > 0
+        ? Math.round(vBitrateRaw)
+        : Number.isFinite(fmtBitrateRaw) && fmtBitrateRaw > 0
+        ? Math.max(0, Math.round(fmtBitrateRaw - (audioBitrate || 0)))
+        : null;
+    const audioChannels =
+      typeof aStream?.channels === 'number' && aStream.channels > 0 ? aStream.channels : null;
 
     return {
       width,
@@ -536,6 +626,9 @@ async function probeMediaFile(filePath: string): Promise<{
       vcodec: vStream?.codec_name || null,
       acodec: aStream?.codec_name || null,
       audioSampleRate: Number.isFinite(sampleRate) ? sampleRate : null,
+      videoBitrate,
+      audioBitrate,
+      audioChannels,
     };
   } catch {
     return {
@@ -547,6 +640,9 @@ async function probeMediaFile(filePath: string): Promise<{
       vcodec: null,
       acodec: null,
       audioSampleRate: null,
+      videoBitrate: null,
+      audioBitrate: null,
+      audioChannels: null,
     };
   }
 }
@@ -765,6 +861,9 @@ async function verifyMp4Integrity(filePath: string): Promise<Mp4VerificationResu
         vcodec: null,
         acodec: null,
         audioSampleRate: null,
+        videoBitrate: null,
+        audioBitrate: null,
+        audioChannels: null,
       },
       issues: ['Dosya eksik veya boş (< 4 KB).'],
     };
@@ -1280,6 +1379,9 @@ function closeChatArchive(session: ActiveSession): boolean {
   return false;
 }
 
+const MAX_RECONNECT_ATTEMPTS = 8;
+const RECONNECT_BACKOFF_MS = [3000, 6000, 10000, 15000, 20000, 25000, 30000, 30000];
+
 function spawnSegmentCapture(
   session: ActiveSession,
   upstreamUrl: string,
@@ -1290,9 +1392,12 @@ function spawnSegmentCapture(
     throw new Error('Geçersiz canlı yayın akış adresi.');
   }
 
-  const segIndex = session.segmentCounter++;
-  const segPath = safeResolve(SEGMENTS_DIR, `${session.id}_${segIndex}.ts`);
-  session.segments.push(segPath);
+  const settings = loadDbSettings();
+  const chunkSec = Math.max(300, Math.min(7200, (settings.segmentChunkMinutes || 30) * 60));
+  const runIndex = session.segmentCounter++;
+  const runPattern = safeResolve(SEGMENTS_DIR, `${session.id}_r${runIndex}_%04d.ts`);
+  const firstChunkHint = safeResolve(SEGMENTS_DIR, `${session.id}_r${runIndex}_0000.ts`);
+  session.segments.push(firstChunkHint);
 
   const headerLines = [
     `User-Agent: ${BROWSER_UA}`,
@@ -1301,6 +1406,7 @@ function spawnSegmentCapture(
   if (cookieHeader) headerLines.push(`Cookie: ${cookieHeader}`);
   const headersArg = `${headerLines.join('\r\n')}\r\n`;
 
+  // Lossless stream copy rotated into independent crash-safe MPEG-TS chunks
   const args = [
     '-hide_banner',
     '-loglevel',
@@ -1312,7 +1418,7 @@ function spawnSegmentCapture(
     '-reconnect_streamed',
     '1',
     '-reconnect_delay_max',
-    '4',
+    '5',
     '-rw_timeout',
     '15000000',
     '-i',
@@ -1324,9 +1430,15 @@ function spawnSegmentCapture(
     '-c',
     'copy',
     '-f',
+    'segment',
+    '-segment_format',
     'mpegts',
+    '-segment_time',
+    String(chunkSec),
+    '-reset_timestamps',
+    '1',
     '-y',
-    segPath,
+    runPattern,
   ];
 
   session.lastStderr = '';
@@ -1342,6 +1454,7 @@ function spawnSegmentCapture(
   session.process = proc;
   session.currentRunStartedMs = Date.now();
   session.record.status = 'recording';
+  session.record.recordingState = 'rec';
 
   proc.once('exit', (code) => {
     if (session.process === proc) session.process = null;
@@ -1354,53 +1467,100 @@ function spawnSegmentCapture(
       return;
     }
 
-    // Unexpected exit while still recording -> check live & attempt auto-reconnect (never delete temp segments!)
-    void (async () => {
+    // Unexpected exit while still recording -> exponential backoff reconnect (never drop written chunks!)
+    const attemptReconnect = async () => {
       try {
         const latest = await fetchTikTokLiveStatus(session.handle, { verifyStream: true });
         if (session.stopping || session.paused) return;
 
         if (!latest.isLive) {
-          session.record.warningMessage = 'Yayın sona erdi — kayıt otomatik olarak tamamlandı ve arşive taşındı.';
+          session.record.warningMessage =
+            'Yayın sona erdi — kayıt otomatik olarak tamamlandı ve arşive taşındı.';
           await finalizeRecording(session.id, 'completed');
           return;
         }
 
-        if (session.reconnectAttempts < 3 && latest.streamAvailable && latest.streamOptions.length > 0) {
+        if (
+          session.reconnectAttempts < MAX_RECONNECT_ATTEMPTS &&
+          latest.streamAvailable &&
+          latest.streamOptions.length > 0
+        ) {
           session.reconnectAttempts += 1;
           session.record.networkInterrupted = true;
           const picked = pickBestQualityOption(latest.streamOptions, session.record.qualityRequested);
-          const fresh = picked ? getCachedLiveStream(session.handle, picked.format, picked.quality) : null;
+          const fresh = picked
+            ? getCachedLiveStream(session.handle, picked.format, picked.quality)
+            : null;
           if (fresh && picked) {
-            session.record.warningMessage = `Bağlantı yenilendi (deneme ${session.reconnectAttempts}/3).`;
-            spawnSegmentCapture(session, fresh.upstreamUrl, fresh.cookieHeader, picked.format);
+            const delayMs =
+              RECONNECT_BACKOFF_MS[
+                Math.min(RECONNECT_BACKOFF_MS.length - 1, session.reconnectAttempts - 1)
+              ];
+            session.record.recordingState = 'recovering';
+            session.record.warningMessage = `Bağlantı koptu — yeniden bağlanılıyor (deneme ${session.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}, ${Math.round(delayMs / 1000)} sn)…`;
+            upsertRecordingRow(session.record);
+            if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
+            session.reconnectTimer = setTimeout(() => {
+              session.reconnectTimer = null;
+              if (session.stopping || session.paused) return;
+              try {
+                spawnSegmentCapture(session, fresh.upstreamUrl, fresh.cookieHeader, picked.format);
+              } catch {
+                void finalizeRecording(
+                  session.id,
+                  getSegmentsSize(getAllSessionSegments(session)) > 32 * 1024
+                    ? 'interrupted'
+                    : 'failed'
+                );
+              }
+            }, delayMs);
             return;
           }
         }
 
         const reason =
           code !== 0
-            ? 'Yayın akışı internet/kaynak nedeniyle kesildi ve yeniden bağlanılamadı.'
+            ? `Yayın akışı internet/kaynak nedeniyle kesildi (${MAX_RECONNECT_ATTEMPTS} deneme başarısız).`
             : 'Canlı yayın akışı sonlandı.';
         session.record.networkInterrupted = true;
-        if (getSegmentsSize(session.segments) > 32 * 1024) {
-          session.record.warningMessage = `${reason} Mevcut kısım kurtarılarak arşive kaydedildi.`;
+        const diskSegs = getAllSessionSegments(session);
+        if (getSegmentsSize(diskSegs) > 32 * 1024) {
+          session.record.warningMessage = `${reason} Mevcut parçalar kurtarılarak arşive kaydedildi.`;
           await finalizeRecording(session.id, 'interrupted');
         } else {
           session.record.errorMessage = reason;
           await finalizeRecording(session.id, 'failed');
         }
       } catch {
-        if (!session.stopping) {
+        if (!session.stopping && !session.paused) {
+          if (session.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+            session.reconnectAttempts += 1;
+            const delayMs =
+              RECONNECT_BACKOFF_MS[
+                Math.min(RECONNECT_BACKOFF_MS.length - 1, session.reconnectAttempts - 1)
+              ];
+            session.record.networkInterrupted = true;
+            session.record.recordingState = 'recovering';
+            session.record.warningMessage = `Ağ doğrulaması başarısız — ${Math.round(delayMs / 1000)} sn sonra tekrar denenecek (${session.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}).`;
+            upsertRecordingRow(session.record);
+            if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
+            session.reconnectTimer = setTimeout(() => {
+              session.reconnectTimer = null;
+              void attemptReconnect();
+            }, delayMs);
+            return;
+          }
           session.record.networkInterrupted = true;
           session.record.errorMessage = 'İnternet bağlantısı koptu ve yayın durumu doğrulanamadı.';
           await finalizeRecording(
             session.id,
-            getSegmentsSize(session.segments) > 32 * 1024 ? 'interrupted' : 'failed'
+            getSegmentsSize(getAllSessionSegments(session)) > 32 * 1024 ? 'interrupted' : 'failed'
           );
         }
       }
-    })();
+    };
+
+    void attemptReconnect();
   });
 }
 
@@ -1423,6 +1583,10 @@ async function finalizeRecording(
   session.record.recordingState = 'processing';
   if (session.statusTimer) clearInterval(session.statusTimer);
   if (session.roomPollTimer) clearInterval(session.roomPollTimer);
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
   upsertRecordingRow(session.record);
 
   await stopProcessGracefully(session.process);
@@ -1437,9 +1601,12 @@ async function finalizeRecording(
   const nowMs = Date.now();
   session.record.endedAt = nowIso;
 
+  const finalSegments = getAllSessionSegments(session);
+  session.record.chunkCount = Math.max(1, finalSegments.length);
+
   let mp4Path: string | null = null;
   try {
-    mp4Path = await remuxSegmentsToMp4(session.id, session.segments);
+    mp4Path = await remuxSegmentsToMp4(session.id, finalSegments);
   } catch (err) {
     console.error('Remux failed for', session.id, err);
     mp4Path = null;
@@ -1491,6 +1658,9 @@ async function finalizeRecording(
     session.record.vcodec = verification.meta.vcodec;
     session.record.acodec = verification.meta.acodec;
     session.record.audioSampleRate = verification.meta.audioSampleRate;
+    session.record.videoBitrate = verification.meta.videoBitrate;
+    session.record.audioBitrate = verification.meta.audioBitrate;
+    session.record.audioChannels = verification.meta.audioChannels;
     session.record.durationSec =
       verification.meta.durationSec > 0 ? verification.meta.durationSec : session.accumulatedSec;
     session.record.qualityActual = formatQualityLabel(
@@ -1566,8 +1736,8 @@ async function finalizeRecording(
       'Yayın akışından yeterli geçerli video verisi alınamadı. Boş dosya oluşturulmadı.';
 
     // Remove segments only if no data at all (otherwise keep for manual retry/diagnostics)
-    if (getSegmentsSize(session.segments) < 16 * 1024) {
-      for (const s of session.segments) {
+    if (getSegmentsSize(finalSegments) < 16 * 1024) {
+      for (const s of finalSegments) {
         try {
           if (fs.existsSync(s)) fs.unlinkSync(s);
         } catch {
@@ -1599,6 +1769,7 @@ export async function startRecording(opts: {
   mode?: 'manual' | 'auto';
   recordChat?: boolean;
   exemptFromAutoDelete?: boolean;
+  continueFromId?: string;
 }): Promise<{ ok: true; recording: LiveRecordingRecord } | { ok: false; error: string; code: number }> {
   initializeRecordingsEngine();
   const settings = loadDbSettings();
@@ -1669,9 +1840,31 @@ export async function startRecording(opts: {
     };
   }
 
+  // Resolve multi-part continuation link if requested
+  let sessionGroupId: string | null = null;
+  let partNumber = 1;
+  let parentRecordingId: string | null = null;
+  let inheritedTitle: string | null = null;
+  if (opts.continueFromId && isValidRecordingId(opts.continueFromId)) {
+    const prev = getRecordingRowById(opts.continueFromId);
+    if (prev) {
+      const grp = prev.sessionGroupId || prev.id;
+      const existingParts = getRecordingsBySessionGroup(grp).filter((p) => !p.isMerged);
+      const maxPart = existingParts.reduce((m, p) => Math.max(m, p.partNumber || 1), 0);
+      sessionGroupId = grp;
+      partNumber = Math.max(1, maxPart) + 1;
+      parentRecordingId = prev.id;
+      inheritedTitle = prev.customTitle || prev.title;
+      // Ensure original Part 1 explicitly stores the group ID
+      if (!prev.sessionGroupId || prev.sessionGroupId !== grp) {
+        setRecordingSessionGroup(prev.id, grp, prev.partNumber || 1);
+      }
+    }
+  }
+
   // Prevent duplicate auto-record for the exact same broadcast room
   const roomDedupeKey = `${status.handle.toLowerCase()}:${status.roomId || new Date().toISOString().slice(0, 10)}`;
-  if (mode === 'auto' && hasRecordedRoomKey(roomDedupeKey)) {
+  if (mode === 'auto' && !parentRecordingId && hasRecordedRoomKey(roomDedupeKey)) {
     return { ok: false, error: 'Bu yayın daha önce otomatik kaydedildi.', code: 409 };
   }
 
@@ -1695,8 +1888,8 @@ export async function startRecording(opts: {
     handle: status.handle,
     nickname: status.nickname,
     avatarProxyUrl: status.avatarProxyUrl,
-    title: status.title || `@${status.handle} Canlı Yayını`,
-    customTitle: null,
+    title: inheritedTitle || status.title || `@${status.handle} Canlı Yayını`,
+    customTitle: inheritedTitle ? `${inheritedTitle.replace(/\s*\(Part\s*\d+\)\s*$/i, '')} (Part ${partNumber})` : null,
     roomId: status.roomId,
     liveUrl: status.liveUrl,
     mode,
@@ -1726,11 +1919,20 @@ export async function startRecording(opts: {
     vcodec: picked.vcodec,
     acodec: null,
     audioSampleRate: null,
+    videoBitrate: picked.bitrate ?? null,
+    audioBitrate: null,
+    audioChannels: null,
     format: 'mp4',
     sourceFormat: picked.format,
     qualityRequested,
     qualityActual: formatQualityLabel(w, h, picked.quality.toUpperCase()),
     targetQualityNote: null,
+    sessionGroupId: sessionGroupId || id,
+    partNumber,
+    parentRecordingId,
+    mergedFromIds: [],
+    isMerged: false,
+    chunkCount: 1,
     hasChatArchive: false,
     chatNote: null,
     errorMessage: null,
@@ -1756,6 +1958,8 @@ export async function startRecording(opts: {
     currentRunStartedMs: null,
     statusTimer: null,
     roomPollTimer: null,
+    reconnectTimer: null,
+    lastDbPersistMs: Date.now(),
     chatAbort: null,
     chatStream: null,
     chatLineCount: 0,
@@ -1794,24 +1998,38 @@ export async function startRecording(opts: {
       : `@${status.handle} manuel canlı kaydı başlatıldı.`
   );
 
-  // Live metrics, duration cap, and storage watchdog every 3s
+  // Live metrics, optional duration cap (0 = unlimited!), periodic DB checkpoint, and storage watchdog every 3s
   session.statusTimer = setInterval(() => {
     const runningSec =
       session.currentRunStartedMs ? Math.round((Date.now() - session.currentRunStartedMs) / 1000) : 0;
+    const diskSegs = getAllSessionSegments(session);
     session.record.durationSec = session.accumulatedSec + runningSec;
-    session.record.fileSizeBytes = getSegmentsSize(session.segments);
+    session.record.fileSizeBytes = getSegmentsSize(diskSegs);
+    session.record.chunkCount = Math.max(1, diskSegs.length);
+
+    // Persist live progress to SQLite every 15s so crash recovery & reconnects stay accurate
+    if (Date.now() - session.lastDbPersistMs >= 15000) {
+      session.lastDbPersistMs = Date.now();
+      try {
+        upsertRecordingRow(session.record);
+      } catch {
+        // ignore transient busy error
+      }
+    }
 
     const curSettings = loadDbSettings();
-    const maxSec = curSettings.maxDurationMinutes * 60;
-    if (session.record.durationSec >= maxSec) {
-      session.record.warningMessage = `Maksimum kayıt süresine (${curSettings.maxDurationMinutes} dk) ulaşıldı — kayıt tamamlandı.`;
-      void finalizeRecording(session.id, 'completed');
-      return;
+    if (curSettings.maxDurationMinutes > 0) {
+      const maxSec = curSettings.maxDurationMinutes * 60;
+      if (session.record.durationSec >= maxSec) {
+        session.record.warningMessage = `Belirlenen kayıt süresine (${curSettings.maxDurationMinutes} dk) ulaşıldı — kayıt güvenle tamamlandı.`;
+        void finalizeRecording(session.id, 'completed');
+        return;
+      }
     }
 
     const st = getStorageStatus();
     if (st.usedBytes >= st.maxBytes || (st.freeDiskBytes !== null && st.freeDiskBytes < 100 * 1024 * 1024)) {
-      session.record.warningMessage = 'Depolama limitine ulaşıldı — mevcut kayıt güvenle kaydedildi.';
+      session.record.warningMessage = 'Depolama limitine ulaşıldı — mevcut kayıt parçaları güvenle kaydedildi.';
       void finalizeRecording(session.id, 'completed');
     }
   }, 3000);
@@ -1841,6 +2059,10 @@ export async function pauseRecording(id: string): Promise<LiveRecordingRecord | 
   if (session.paused) return { ...session.record };
 
   session.paused = true;
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
   if (session.currentRunStartedMs) {
     session.accumulatedSec += Math.max(0, Math.round((Date.now() - session.currentRunStartedMs) / 1000));
     session.currentRunStartedMs = null;
@@ -1849,7 +2071,10 @@ export async function pauseRecording(id: string): Promise<LiveRecordingRecord | 
   session.process = null;
   session.record.status = 'paused';
   session.record.durationSec = session.accumulatedSec;
-  session.record.fileSizeBytes = getSegmentsSize(session.segments);
+  const diskSegs = getAllSessionSegments(session);
+  session.record.fileSizeBytes = getSegmentsSize(diskSegs);
+  session.record.chunkCount = Math.max(1, diskSegs.length);
+  upsertRecordingRow(session.record);
   return { ...session.record };
 }
 
@@ -1889,6 +2114,343 @@ export async function stopRecording(id: string): Promise<LiveRecordingRecord | n
   return finalizeRecording(id, 'completed');
 }
 
+/**
+ * Starts a NEW recording part linked to a previously stopped/interrupted broadcast recording.
+ * Example: Part 1 (00:00–01:00) -> Continue -> Part 2 (01:00–02:15) -> Part 3 (02:15–03:30)
+ */
+export async function continueRecording(
+  previousId: string,
+  opts?: { quality?: RecordingQualityPref; recordChat?: boolean; exemptFromAutoDelete?: boolean }
+): Promise<{ ok: true; recording: LiveRecordingRecord } | { ok: false; error: string; code: number }> {
+  initializeRecordingsEngine();
+  if (!isValidRecordingId(previousId)) {
+    return { ok: false, error: 'Geçersiz kayıt kimliği.', code: 400 };
+  }
+  const prev = getRecordingRowById(previousId);
+  if (!prev) {
+    return { ok: false, error: 'Devam edilecek önceki kayıt parçası bulunamadı.', code: 404 };
+  }
+  const res = await startRecording({
+    handle: prev.handle,
+    quality: opts?.quality || prev.qualityRequested || 'auto',
+    mode: 'manual',
+    recordChat: opts?.recordChat,
+    exemptFromAutoDelete: opts?.exemptFromAutoDelete ?? prev.exemptFromAutoDelete,
+    continueFromId: prev.id,
+  });
+  if (res.ok) {
+    pushDbNotification(
+      res.recording.id,
+      res.recording.handle,
+      'resumed',
+      'manual',
+      `@${res.recording.handle} kaydı Part ${res.recording.partNumber} olarak kaldığı yerden devam ediyor.`
+    );
+  }
+  return res;
+}
+
+/**
+ * Merges 2+ recorded MP4 parts into a single verified faststart MP4 file.
+ * - Uses lossless stream copy (-c copy) when codecs/resolution/audio match.
+ * - Automatically adapts to the highest source resolution/fps with high-quality H.264/AAC sync
+ *   when broadcast quality changed between parts (zero dropped audio/video sync).
+ */
+export async function mergeRecordings(opts: {
+  groupId?: string;
+  recordingIds?: string[];
+  customTitle?: string;
+  deleteSources?: boolean;
+}): Promise<{ ok: true; recording: LiveRecordingRecord; method: 'lossless_copy' | 'adaptive_sync' } | { ok: false; error: string; code: number }> {
+  initializeRecordingsEngine();
+
+  let parts: LiveRecordingRecord[] = [];
+  if (Array.isArray(opts.recordingIds) && opts.recordingIds.length > 0) {
+    const seen = new Set<string>();
+    for (const rawId of opts.recordingIds) {
+      if (typeof rawId !== 'string' || !isValidRecordingId(rawId) || seen.has(rawId)) continue;
+      seen.add(rawId);
+      const row = getRecordingRowById(rawId);
+      if (row) parts.push(row);
+    }
+  } else if (typeof opts.groupId === 'string' && isValidRecordingId(opts.groupId)) {
+    parts = getRecordingsBySessionGroup(opts.groupId).filter((p) => !p.isMerged);
+  }
+
+  parts = parts
+    .filter((p) => !activeSessions.has(p.id) && p.lifecycleState !== 'trash')
+    .sort((a, b) => {
+      if ((a.partNumber || 1) !== (b.partNumber || 1)) return (a.partNumber || 1) - (b.partNumber || 1);
+      return new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime();
+    });
+
+  if (parts.length < 2) {
+    return { ok: false, error: 'Birleştirme için en az 2 tamamlanmış kayıt parçası gerekir.', code: 400 };
+  }
+
+  const inputPaths: Array<{ rec: LiveRecordingRecord; mp4Path: string; meta: Awaited<ReturnType<typeof probeMediaFile>> }> = [];
+  for (const rec of parts) {
+    const mp4Path = getRecordingFilePath(rec.id, 'video');
+    if (!mp4Path || getFileSizeSafe(mp4Path) < 4096) {
+      return { ok: false, error: `Kayıt parçası (${rec.id}) diskte bulunamadı veya bozuk.`, code: 404 };
+    }
+    const meta = await probeMediaFile(mp4Path);
+    inputPaths.push({ rec, mp4Path, meta });
+  }
+
+  const storage = getStorageStatus();
+  const estBytes = inputPaths.reduce((s, x) => s + getFileSizeSafe(x.mp4Path), 0);
+  if (storage.freeDiskBytes !== null && storage.freeDiskBytes < estBytes + 100 * 1024 * 1024) {
+    return { ok: false, error: 'Birleştirme için yeterli boş disk alanı yok.', code: 507 };
+  }
+
+  const first = inputPaths[0].rec;
+  const last = inputPaths[inputPaths.length - 1].rec;
+  const mergedId = `rec_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const outPath = safeResolve(FILES_DIR, `${mergedId}.mp4`);
+  const listPath = safeResolve(SEGMENTS_DIR, `${mergedId}_merge_concat.txt`);
+
+  // Check if all parts share identical stream parameters for zero-reencode lossless merge
+  const ref = inputPaths[0].meta;
+  const canLosslessCopy = inputPaths.every(
+    (x) =>
+      Boolean(x.meta.vcodec && ref.vcodec) &&
+      x.meta.vcodec === ref.vcodec &&
+      x.meta.width === ref.width &&
+      x.meta.height === ref.height &&
+      x.meta.acodec === ref.acodec &&
+      x.meta.audioSampleRate === ref.audioSampleRate &&
+      x.meta.audioChannels === ref.audioChannels
+  );
+
+  let method: 'lossless_copy' | 'adaptive_sync' = 'lossless_copy';
+  const cleanupTemp = () => {
+    try { if (fs.existsSync(listPath)) fs.unlinkSync(listPath); } catch { /* ignore */ }
+  };
+
+  try {
+    let succeeded = false;
+    if (canLosslessCopy) {
+      try {
+        const concatText = inputPaths
+          .map((x) => `file '${x.mp4Path.replace(/'/g, "'\\''")}'`)
+          .join('\n');
+        fs.writeFileSync(listPath, concatText, 'utf-8');
+        await execFileAsync(
+          FFMPEG_BIN,
+          [
+            '-y',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-fflags',
+            '+genpts',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            listPath,
+            '-c',
+            'copy',
+            '-avoid_negative_ts',
+            'make_zero',
+            '-movflags',
+            '+faststart',
+            outPath,
+          ],
+          { timeout: 600000 }
+        );
+        if (getFileSizeSafe(outPath) > 4096) {
+          const check = inspectMp4Atoms(outPath);
+          if (check.validFtyp && check.hasMoov && check.hasMdat) {
+            succeeded = true;
+            method = 'lossless_copy';
+          }
+        }
+      } catch {
+        try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch { /* ignore */ }
+      }
+    }
+
+    if (!succeeded) {
+      // Adaptive highest-quality merge (handles resolution/FPS/audio changes between parts!)
+      method = 'adaptive_sync';
+      let targetW = 0;
+      let targetH = 0;
+      let targetFps = 30;
+      for (const x of inputPaths) {
+        if ((x.meta.width || 0) * (x.meta.height || 0) > targetW * targetH) {
+          targetW = x.meta.width || 0;
+          targetH = x.meta.height || 0;
+        }
+        if ((x.meta.fps || 0) > targetFps) targetFps = Math.min(60, Math.round(x.meta.fps || 30));
+      }
+      if (targetW < 2 || targetH < 2) {
+        targetW = 1080;
+        targetH = 1920;
+      }
+      // Ensure even dimensions for H.264 yuv420p
+      targetW = targetW % 2 === 0 ? targetW : targetW + 1;
+      targetH = targetH % 2 === 0 ? targetH : targetH + 1;
+
+      const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
+      for (const x of inputPaths) {
+        args.push('-i', x.mp4Path);
+      }
+
+      const filters: string[] = [];
+      const concatInputs: string[] = [];
+      for (let i = 0; i < inputPaths.length; i++) {
+        const hasAudio = Boolean(inputPaths[i].meta.acodec);
+        const dur = Math.max(1, inputPaths[i].meta.durationSec || inputPaths[i].rec.durationSec || 1);
+        filters.push(
+          `[${i}:v:0]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${targetFps},format=yuv420p[v${i}]`
+        );
+        if (hasAudio) {
+          filters.push(
+            `[${i}:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
+          );
+        } else {
+          filters.push(`anullsrc=r=48000:cl=stereo:d=${dur}[a${i}]`);
+        }
+        concatInputs.push(`[v${i}][a${i}]`);
+      }
+      filters.push(`${concatInputs.join('')}concat=n=${inputPaths.length}:v=1:a=1[vout][aout]`);
+
+      args.push(
+        '-filter_complex',
+        filters.join(';'),
+        '-map',
+        '[vout]',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '18',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-movflags',
+        '+faststart',
+        outPath
+      );
+
+      await execFileAsync(FFMPEG_BIN, args, { timeout: 900000 });
+    }
+  } finally {
+    cleanupTemp();
+  }
+
+  if (getFileSizeSafe(outPath) < 4096) {
+    try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch { /* ignore */ }
+    return { ok: false, error: 'Parçalar birleştirilemedi.', code: 500 };
+  }
+
+  const verification = await verifyMp4Integrity(outPath);
+  const thumbPath = safeResolve(THUMBS_DIR, `${mergedId}.jpg`);
+  const hasThumb = await extractThumbnail(outPath, thumbPath);
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const baseTitle = (opts.customTitle || first.customTitle || first.title || `@${first.handle} Canlı Yayını`)
+    .replace(/\s*\(Part\s*\d+\)\s*$/i, '')
+    .trim();
+  const totalSecSum = parts.reduce((s, p) => s + (p.durationSec || 0), 0);
+  const groupId = first.sessionGroupId || first.id;
+
+  const mergedRecord: LiveRecordingRecord = {
+    id: mergedId,
+    handle: first.handle,
+    nickname: first.nickname,
+    avatarProxyUrl: first.avatarProxyUrl,
+    title: `${baseTitle} (${parts.length} Parça Birleştirildi)`,
+    customTitle: opts.customTitle?.trim() || `${baseTitle} (Birleşik · ${parts.length} Parça)`,
+    roomId: first.roomId,
+    liveUrl: first.liveUrl,
+    mode: first.mode,
+    status: verification.playable ? 'completed' : 'failed',
+    recordingState: verification.playable ? 'ready' : 'error',
+    lifecycleState: 'archive',
+    startedAt: first.startedAt,
+    endedAt: last.endedAt || nowIso,
+    archivedAt: nowIso,
+    expiresToTrashAt: first.exemptFromAutoDelete
+      ? null
+      : new Date(nowMs + ARCHIVE_RETENTION_MS).toISOString(),
+    trashedAt: null,
+    purgeAt: null,
+    exemptFromAutoDelete: parts.some((p) => p.exemptFromAutoDelete),
+    sha256: verification.sha256,
+    integrityVerified: Boolean(verification.sha256 && verification.playable),
+    playable: verification.playable,
+    moovFastStart: verification.hasFastStart,
+    audioCompatible: verification.audioCompatible,
+    lastVerifiedAt: nowIso,
+    networkInterrupted: false,
+    durationSec: verification.meta.durationSec > 0 ? verification.meta.durationSec : totalSecSum,
+    fileSizeBytes: verification.fileSizeBytes,
+    resolution: verification.meta.resolution,
+    width: verification.meta.width,
+    height: verification.meta.height,
+    fps: verification.meta.fps,
+    vcodec: verification.meta.vcodec,
+    acodec: verification.meta.acodec,
+    audioSampleRate: verification.meta.audioSampleRate,
+    videoBitrate: verification.meta.videoBitrate,
+    audioBitrate: verification.meta.audioBitrate,
+    audioChannels: verification.meta.audioChannels,
+    format: 'mp4',
+    sourceFormat: first.sourceFormat,
+    qualityRequested: first.qualityRequested,
+    qualityActual: formatQualityLabel(
+      verification.meta.width,
+      verification.meta.height,
+      first.qualityActual
+    ),
+    targetQualityNote:
+      method === 'lossless_copy'
+        ? `${parts.length} parça kayıpsız olarak (-c copy) birleştirildi.`
+        : `${parts.length} parça farklı kaynak kalitelerine uyum sağlanarak (H.264/AAC-LC senkron) birleştirildi.`,
+    sessionGroupId: groupId,
+    partNumber: 1,
+    parentRecordingId: null,
+    mergedFromIds: parts.map((p) => p.id),
+    isMerged: true,
+    chunkCount: parts.length,
+    hasChatArchive: false,
+    chatNote: null,
+    errorMessage: verification.playable ? null : verification.issues[0] || 'Birleşik MP4 doğrulanamadı.',
+    warningMessage: null,
+    ...buildRecordUrls(mergedId, hasThumb, false),
+  };
+
+  upsertRecordingRow(mergedRecord, { archiveWarned2h: false, trashWarned24h: false });
+
+  if (opts.deleteSources) {
+    for (const p of parts) {
+      deleteRecording(p.id);
+    }
+  }
+
+  pushDbNotification(
+    mergedId,
+    mergedRecord.handle,
+    'merged',
+    'manual',
+    `@${mergedRecord.handle} için ${parts.length} kayıt parçası tek bir MP4 dosyasında birleştirildi.`
+  );
+
+  return { ok: true, recording: mergedRecord, method };
+}
+
 export function listRecordings(): {
   recordings: LiveRecordingRecord[];
   trash: LiveRecordingRecord[];
@@ -1902,13 +2464,17 @@ export function listRecordings(): {
   initializeRecordingsEngine();
   runLifecycleCleanupTick(false);
 
-  const active = Array.from(activeSessions.values()).map((s) => ({
-    ...s.record,
-    durationSec:
-      s.accumulatedSec +
-      (s.currentRunStartedMs ? Math.round((Date.now() - s.currentRunStartedMs) / 1000) : 0),
-    fileSizeBytes: getSegmentsSize(s.segments),
-  }));
+  const active = Array.from(activeSessions.values()).map((s) => {
+    const diskSegs = getAllSessionSegments(s);
+    return {
+      ...s.record,
+      durationSec:
+        s.accumulatedSec +
+        (s.currentRunStartedMs ? Math.round((Date.now() - s.currentRunStartedMs) / 1000) : 0),
+      fileSizeBytes: getSegmentsSize(diskSegs),
+      chunkCount: Math.max(1, diskSegs.length),
+    };
+  });
 
   const all = getAllRecordingRows().map((x) => {
     const r = x.record;
@@ -2278,6 +2844,9 @@ export async function repairAndVerifyRecording(
     vcodec: verification.meta.vcodec,
     acodec: verification.meta.acodec,
     audioSampleRate: verification.meta.audioSampleRate,
+    videoBitrate: verification.meta.videoBitrate,
+    audioBitrate: verification.meta.audioBitrate,
+    audioChannels: verification.meta.audioChannels,
     format: 'mp4',
     sourceFormat: existing?.sourceFormat || 'hls',
     qualityRequested: existing?.qualityRequested || '1080p',
@@ -2290,6 +2859,12 @@ export async function repairAndVerifyRecording(
       existing?.qualityRequested || '1080p',
       verification.meta
     ),
+    sessionGroupId: existing?.sessionGroupId || id,
+    partNumber: existing?.partNumber || 1,
+    parentRecordingId: existing?.parentRecordingId || null,
+    mergedFromIds: existing?.mergedFromIds || [],
+    isMerged: Boolean(existing?.isMerged),
+    chunkCount: existing?.chunkCount || 1,
     hasChatArchive: Boolean(existing?.hasChatArchive),
     chatNote: existing?.chatNote || null,
     errorMessage: verification.playable
@@ -2335,7 +2910,7 @@ export async function reconcileDiskNow(): Promise<{
     const segFiles = fs.readdirSync(SEGMENTS_DIR);
     const groups = new Map<string, string[]>();
     for (const f of segFiles) {
-      const m = f.match(/^(rec_\d+_[a-z0-9]{6})_(\d+)\.ts$/);
+      const m = f.match(/^(rec_\d+_[a-z0-9]{6})_(?:r\d+_)?\d+\.ts$/);
       if (!m) continue;
       if (activeSessions.has(m[1])) continue;
       const list = groups.get(m[1]) || [];
@@ -2440,6 +3015,9 @@ export async function reconcileDiskNow(): Promise<{
         vcodec: verification.meta.vcodec,
         acodec: verification.meta.acodec,
         audioSampleRate: verification.meta.audioSampleRate,
+        videoBitrate: verification.meta.videoBitrate,
+        audioBitrate: verification.meta.audioBitrate,
+        audioChannels: verification.meta.audioChannels,
         format: 'mp4',
         sourceFormat: 'hls',
         qualityRequested: '1080p',
@@ -2449,6 +3027,12 @@ export async function reconcileDiskNow(): Promise<{
           'Orijinal'
         ),
         targetQualityNote: buildTargetQualityNote('1080p', verification.meta),
+        sessionGroupId: recId,
+        partNumber: 1,
+        parentRecordingId: null,
+        mergedFromIds: [],
+        isMerged: false,
+        chunkCount: 1,
         hasChatArchive: false,
         chatNote: null,
         errorMessage: verification.playable ? null : verification.issues[0] || 'Dosya doğrulanamadı.',

@@ -14,10 +14,12 @@ import {
 } from 'lucide-react';
 import type { TikTokAuthStatus } from '../types.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
+import { getOAuthApiOrigin, isAllowedOAuthOrigin, oauthApiUrl } from '../utils/api.ts';
 
 interface TikTokAccountCardProps {
   authStatus: TikTokAuthStatus | null;
   isLoading: boolean;
+  connectionError?: string | null;
   onRefreshStatus: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -25,6 +27,7 @@ interface TikTokAccountCardProps {
 export function TikTokAccountCard({
   authStatus,
   isLoading,
+  connectionError = null,
   onRefreshStatus,
   onToast,
 }: TikTokAccountCardProps) {
@@ -43,8 +46,8 @@ export function TikTokAccountCard({
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      // Strictly validate origin and popup source
-      if (event.origin !== window.location.origin) return;
+      // Strictly validate origin (same-origin or configured backend origin) and popup source
+      if (!isAllowedOAuthOrigin(event.origin)) return;
       if (popupRef.current && event.source !== popupRef.current) return;
       const data = event.data as { type?: string; error?: string } | null;
       if (!data || typeof data.type !== 'string') return;
@@ -75,7 +78,7 @@ export function TikTokAccountCard({
     setActionError(null);
     setBusyAction('login');
     try {
-      const res = await fetch('/api/auth/url', {
+      const res = await fetch(oauthApiUrl('/api/auth/url'), {
         method: 'GET',
         credentials: 'include',
       });
@@ -121,7 +124,7 @@ export function TikTokAccountCard({
     setActionError(null);
     setBusyAction('refresh');
     try {
-      const res = await fetch('/api/auth/refresh', {
+      const res = await fetch(oauthApiUrl('/api/auth/refresh'), {
         method: 'POST',
         credentials: 'include',
       });
@@ -143,7 +146,7 @@ export function TikTokAccountCard({
     setActionError(null);
     setBusyAction('logout');
     try {
-      const res = await fetch('/api/auth/logout', {
+      const res = await fetch(oauthApiUrl('/api/auth/logout'), {
         method: 'POST',
         credentials: 'include',
       });
@@ -161,8 +164,11 @@ export function TikTokAccountCard({
     }
   };
 
+  const rawRedirectUri = authStatus?.redirectUri || '';
   const callbackUrl =
-    authStatus?.redirectUri || `${window.location.origin}/auth/callback`;
+    rawRedirectUri && !/ais-(?:dev|pre)-[^/]+\.run\.app/i.test(rawRedirectUri)
+      ? rawRedirectUri
+      : `${getOAuthApiOrigin()}/auth/callback`;
 
   const handleCopyCallback = async () => {
     try {
@@ -193,7 +199,7 @@ export function TikTokAccountCard({
         <div className="flex items-start gap-3.5 min-w-0">
           {authenticated && user?.avatarProxyUrl ? (
             <img
-              src={user.avatarProxyUrl}
+              src={oauthApiUrl(user.avatarProxyUrl)}
               alt={user.displayName}
               referrerPolicy="no-referrer"
               className="h-14 w-14 rounded-2xl object-cover border border-[#38BDF8]/40 shrink-0"
@@ -235,6 +241,8 @@ export function TikTokAccountCard({
                   ? 'Oturum Süresi Doldu'
                   : configured
                   ? 'Girişe Hazır'
+                  : connectionError
+                  ? 'CORS / Bağlantı Bekliyor'
                   : 'Uygulama Ayarı Bekliyor'}
               </span>
             </div>
@@ -346,7 +354,7 @@ export function TikTokAccountCard({
       </div>
 
       {/* Unconfigured setup guidance (no API key input fields!) */}
-      {!configured && (
+      {!configured && !connectionError && (
         <div className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 space-y-2">
           <p className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
             <AlertCircle className="h-4 w-4 shrink-0" />
@@ -428,11 +436,27 @@ export function TikTokAccountCard({
         </div>
       </div>
 
-      {(actionError || authStatus?.lastError) && (
-        <p className="mt-3 flex items-start gap-2 rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-red-200">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-          <span>{actionError || authStatus?.lastError}</span>
-        </p>
+      {(actionError || connectionError || authStatus?.lastError) && (
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-red-200">
+          <p className="flex items-start gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{actionError || connectionError || authStatus?.lastError}</span>
+          </p>
+          {!authenticated && (
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => {
+                setActionError(null);
+                void onRefreshStatus();
+              }}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/20 bg-black/30 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-black/50 disabled:opacity-50 shrink-0"
+            >
+              <RefreshCw className={`h-3 w-3 ${isLoading ? 'animate-spin' : ''}`} />
+              Tekrar Kontrol Et
+            </button>
+          )}
+        </div>
       )}
     </section>
   );

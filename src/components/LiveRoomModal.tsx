@@ -4,10 +4,13 @@ import mpegts from 'mpegts.js';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   Eye,
   FolderOpen,
+  Heart,
   Info,
   Maximize2,
   MessageSquare,
@@ -25,19 +28,24 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  LiveChatRoomMeta,
+  LivePkState,
   LiveRecordingRecord,
   LiveStreamErrorCode,
   LiveStreamOption,
   RecordingQualityPref,
   TikTokLiveStatus,
 } from '../types.ts';
+import { apiUrl, isExternalApiConfigured } from '../utils/api.ts';
 import { audioManager } from '../utils/audioManager.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
 import { formatBytes, formatDuration } from '../utils/storage.ts';
 import { LiveChatPanel } from './LiveChatPanel.tsx';
+import { LivePkScoreBar } from './LivePkScoreBar.tsx';
 
 interface LiveRoomModalProps {
   live: TikTokLiveStatus | null;
+  liveList?: TikTokLiveStatus[];
   nicknameHint?: string;
   isFavoriteCreator: boolean;
   activeRecordingForHandle?: LiveRecordingRecord | null;
@@ -52,6 +60,7 @@ interface LiveRoomModalProps {
   onStopRecording?: (id: string) => Promise<LiveRecordingRecord | null>;
   onOpenRecordingDownload?: (rec: LiveRecordingRecord) => void;
   onOpenRecordingsArchive?: () => void;
+  onSelectLive?: (next: TikTokLiveStatus) => void;
   onClose: () => void;
   onOpenProfile: (handle: string) => void;
   onToggleFavoriteFromLive: (live: TikTokLiveStatus) => void;
@@ -99,6 +108,7 @@ const MAX_AUTO_RETRIES = 2;
 
 export function LiveRoomModal({
   live,
+  liveList = [],
   nicknameHint,
   isFavoriteCreator,
   activeRecordingForHandle = null,
@@ -109,6 +119,7 @@ export function LiveRoomModal({
   onStopRecording,
   onOpenRecordingDownload,
   onOpenRecordingsArchive,
+  onSelectLive,
   onClose,
   onOpenProfile,
   onToggleFavoriteFromLive,
@@ -116,6 +127,7 @@ export function LiveRoomModal({
 }: LiveRoomModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const stageSwipeLayerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const flvRef = useRef<mpegts.Player | null>(null);
   const retryTimerRef = useRef<number | null>(null);
@@ -123,6 +135,19 @@ export function LiveRoomModal({
   const triedUrlsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const currentRoomIdRef = useRef<string | null>(null);
+  const streamInfoAbortRef = useRef<AbortController | null>(null);
+  const requestGenRef = useRef(0);
+  const streamInfoCacheRef = useRef<Map<string, { status: TikTokLiveStatus; ts: number }>>(new Map());
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startY: number;
+    startX: number;
+    startTime: number;
+    lastY: number;
+    engaged: boolean;
+  } | null>(null);
+  const wheelLockRef = useRef(0);
 
   const [current, setCurrent] = useState<TikTokLiveStatus | null>(live);
   const [selectedOption, setSelectedOption] = useState<LiveStreamOption | null>(null);
@@ -147,8 +172,18 @@ export function LiveRoomModal({
   const [lastCompletedRec, setLastCompletedRec] = useState<LiveRecordingRecord | null>(null);
   const [liveTickSec, setLiveTickSec] = useState(0);
   const [broadcastTick, setBroadcastTick] = useState(0);
+  const [swipeDir, setSwipeDir] = useState<'next' | 'prev' | null>(null);
+  const [swipeTransitionKey, setSwipeTransitionKey] = useState(0);
+  const [showSwipeHint, setShowSwipeHint] = useState(true);
+  const [pkState, setPkState] = useState<LivePkState | null>(null);
+  const [liveLikeCount, setLiveLikeCount] = useState<number | null>(null);
 
   const liveElementId = live ? `live-room-${live.handle.toLowerCase()}` : '';
+  const swipeableList = liveList.length > 1 ? liveList : [];
+  const currentIndex = live
+    ? swipeableList.findIndex((item) => item.handle.toLowerCase() === live.handle.toLowerCase())
+    : -1;
+  const canSwipe = Boolean(onSelectLive && swipeableList.length > 1 && currentIndex >= 0);
 
   // Sync preferred default quality when modal opens for a new handle
   useEffect(() => {
@@ -158,7 +193,18 @@ export function LiveRoomModal({
     setQualityMode('auto');
     setShowQualityMenu(false);
     setIsPaused(false);
+    setPkState(null);
+    setLiveLikeCount(null);
   }, [live?.handle, recordingDefaultQuality]);
+
+  const handleRoomMetaUpdate = useCallback((meta: LiveChatRoomMeta) => {
+    if (typeof meta.likeCount === 'number' && Number.isFinite(meta.likeCount)) {
+      setLiveLikeCount(meta.likeCount);
+    }
+    if (typeof meta.viewerCount === 'number' && Number.isFinite(meta.viewerCount)) {
+      setCurrent((prev) => (prev ? { ...prev, viewerCount: meta.viewerCount } : prev));
+    }
+  }, []);
 
   // Listen to fullscreen state changes
   useEffect(() => {
@@ -239,81 +285,197 @@ export function LiveRoomModal({
     [destroyEngines]
   );
 
-  // Track mount lifetime and stop all audio on unmount/open
+  // Track mount lifetime and stop all audio & in-flight fetches on unmount
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      streamInfoAbortRef.current?.abort();
       destroyEngines();
     };
   }, [destroyEngines]);
 
-  // Verify real stream info whenever live handle changes
+  // Apply a verified TikTokLiveStatus snapshot cleanly
+  const applyVerifiedStatus = useCallback(
+    (st: TikTokLiveStatus) => {
+      setCurrent(st);
+      currentRoomIdRef.current = st.roomId;
+
+      if (!st.isLive) {
+        setSelectedOption(null);
+        setFailure('stream_ended', st.errorMessage || ERROR_DESCRIPTIONS.stream_ended);
+        return;
+      }
+
+      if (!st.streamAvailable || st.streamOptions.length === 0) {
+        setSelectedOption(null);
+        const code: LiveStreamErrorCode = st.errorCode || 'missing_stream_url';
+        setFailure(code, st.errorMessage || ERROR_DESCRIPTIONS[code]);
+        return;
+      }
+
+      const primary = st.streamOptions.find((o) => o.verified) || st.streamOptions[0];
+      setSelectedOption(primary);
+      setPlayerState('loading');
+    },
+    [setFailure]
+  );
+
+  // Verify real stream info whenever live handle changes (with AbortController + 45s cache)
   const verifyAndLoadStreamInfo = useCallback(
     async (handle: string, isManual = false) => {
+      const lower = handle.toLowerCase();
+      streamInfoAbortRef.current?.abort();
+      const myGen = ++requestGenRef.current;
+
       if (isManual) {
         setRefreshing(true);
         retryCountRef.current = 0;
         triedUrlsRef.current.clear();
+        streamInfoCacheRef.current.delete(lower);
+      } else {
+        const cached = streamInfoCacheRef.current.get(lower);
+        if (cached && Date.now() - cached.ts < 45_000 && cached.status.isLive && cached.status.streamAvailable) {
+          applyVerifiedStatus(cached.status);
+          return;
+        }
       }
+
+      const controller = new AbortController();
+      streamInfoAbortRef.current = controller;
       setPlayerState('verifying');
       setErrorCode(null);
       setErrorDetail(null);
 
       try {
-        const res = await fetch(`/api/live/stream-info/${encodeURIComponent(handle)}`);
+        const res = await fetch(apiUrl(`/api/live/stream-info/${encodeURIComponent(handle)}`), {
+          signal: controller.signal,
+        });
+        if (!mountedRef.current || myGen !== requestGenRef.current) return;
         if (!res.ok) {
-          if (mountedRef.current) {
+          if (res.status === 503) {
+            setFailure(
+              'network_error',
+              'Canlı yayın akış proxy servisi bu sunucuda aktif değil. Sürekli çalışan Node.js backend adresini APP_API_BASE_URL olarak tanımlayın.'
+            );
+          } else {
             setFailure(res.status === 403 ? 'stream_restricted' : 'network_error');
           }
           return;
         }
         const data = (await res.json()) as { status?: TikTokLiveStatus };
         const st = data.status;
-        if (!mountedRef.current || !st) {
+        if (!mountedRef.current || myGen !== requestGenRef.current) return;
+        if (!st) {
           setFailure('network_error');
           return;
         }
 
-        setCurrent(st);
-        currentRoomIdRef.current = st.roomId;
-
-        if (!st.isLive) {
-          setSelectedOption(null);
-          setFailure('stream_ended', st.errorMessage || ERROR_DESCRIPTIONS.stream_ended);
-          return;
+        if (st.isLive && st.streamAvailable) {
+          streamInfoCacheRef.current.set(lower, { status: st, ts: Date.now() });
         }
-
-        if (!st.streamAvailable || st.streamOptions.length === 0) {
-          setSelectedOption(null);
-          const code: LiveStreamErrorCode = st.errorCode || 'missing_stream_url';
-          setFailure(code, st.errorMessage || ERROR_DESCRIPTIONS[code]);
-          return;
-        }
-
-        const primary =
-          st.streamOptions.find((o) => o.verified) || st.streamOptions[0];
-        setSelectedOption(primary);
-        setPlayerState('loading');
-      } catch {
-        if (mountedRef.current) {
+        applyVerifiedStatus(st);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (mountedRef.current && myGen === requestGenRef.current) {
           setFailure('network_error');
         }
       } finally {
-        if (mountedRef.current && isManual) {
+        if (mountedRef.current && isManual && myGen === requestGenRef.current) {
           setRefreshing(false);
         }
       }
     },
-    [setFailure]
+    [applyVerifiedStatus, setFailure]
   );
+
+  // Switch cleanly to next/previous live stream in the queue
+  const navigateLive = useCallback(
+    (direction: 'next' | 'prev') => {
+      if (!canSwipe || !onSelectLive) return;
+      const len = swipeableList.length;
+      const nextIndex = direction === 'next' ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
+      const target = swipeableList[nextIndex];
+      if (!target || target.handle.toLowerCase() === live?.handle.toLowerCase()) return;
+
+      setShowSwipeHint(false);
+      setSwipeDir(direction);
+      setSwipeTransitionKey((k) => k + 1);
+      streamInfoAbortRef.current?.abort();
+      destroyEngines();
+      onSelectLive(target);
+    },
+    [canSwipe, currentIndex, destroyEngines, live?.handle, onSelectLive, swipeableList]
+  );
+
+  // Background prefetch adjacent live streams so the next swipe starts instantly
+  useEffect(() => {
+    if (!canSwipe || playerState !== 'playing') return;
+    const len = swipeableList.length;
+    const adjacent = [
+      swipeableList[(currentIndex + 1) % len],
+      swipeableList[(currentIndex - 1 + len) % len],
+    ].filter((item, idx, arr): item is TikTokLiveStatus => {
+      if (!item) return false;
+      const key = item.handle.toLowerCase();
+      if (key === live?.handle.toLowerCase()) return false;
+      if (arr.findIndex((a) => a?.handle.toLowerCase() === key) !== idx) return false;
+      const cached = streamInfoCacheRef.current.get(key);
+      return !(cached && Date.now() - cached.ts < 40_000);
+    });
+
+    if (adjacent.length === 0) return;
+    const timer = window.setTimeout(() => {
+      adjacent.forEach((item) => {
+        const lower = item.handle.toLowerCase();
+        void fetch(apiUrl(`/api/live/stream-info/${encodeURIComponent(item.handle)}`))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { status?: TikTokLiveStatus } | null) => {
+            if (data?.status?.isLive && data.status.streamAvailable) {
+              streamInfoCacheRef.current.set(lower, { status: data.status, ts: Date.now() });
+            }
+          })
+          .catch(() => {
+            // Silent optional prefetch
+          });
+      });
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [canSwipe, currentIndex, live?.handle, playerState, swipeableList]);
+
+  // Keyboard shortcuts: ArrowDown/ArrowUp swipe between live streams, Escape closes
+  useEffect(() => {
+    if (!live) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        destroyEngines();
+        onClose();
+      } else if (e.key === 'ArrowDown' && canSwipe) {
+        e.preventDefault();
+        navigateLive('next');
+      } else if (e.key === 'ArrowUp' && canSwipe) {
+        e.preventDefault();
+        navigateLive('prev');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canSwipe, destroyEngines, live, navigateLive, onClose]);
 
   // Opening a new live room: silence feed audio immediately and run strict verification
   useEffect(() => {
     if (!live) {
+      streamInfoAbortRef.current?.abort();
       destroyEngines();
       setCurrent(null);
       setSelectedOption(null);
+      setSwipeDir(null);
       return;
     }
 
@@ -324,6 +486,7 @@ export function LiveRoomModal({
     setIsMuted(false);
     setCurrent(live);
     setSelectedOption(null);
+    setHlsLevels([]);
     currentRoomIdRef.current = live.roomId;
 
     void verifyAndLoadStreamInfo(live.handle, false);
@@ -452,7 +615,10 @@ export function LiveRoomModal({
               } else if (status === 415) {
                 tryFallbackOrFail('unsupported_format');
               } else {
-                tryFallbackOrFail('network_error');
+                const detail = status
+                  ? `Canlı akış sunucusu HTTP ${status} döndü. Backend bağlantısını veya yayın durumunu kontrol edin.`
+                  : 'Canlı akış sunucusuna erişilemedi (ağ hatası veya CORS/bağlantı kesildi).';
+                tryFallbackOrFail('network_error', detail);
               }
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               hls.recoverMediaError();
@@ -461,11 +627,12 @@ export function LiveRoomModal({
             }
           });
 
-          hls.loadSource(selectedOption.proxyUrl);
+          const resolvedStreamUrl = apiUrl(selectedOption.proxyUrl);
+          hls.loadSource(resolvedStreamUrl);
           hls.attachMedia(el);
         } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
           // Native HLS (Safari / iOS)
-          el.src = selectedOption.proxyUrl;
+          el.src = apiUrl(selectedOption.proxyUrl);
           el.load();
           startPlayback();
         } else {
@@ -479,8 +646,8 @@ export function LiveRoomModal({
             {
               type: 'flv',
               isLive: true,
-              cors: false,
-              url: selectedOption.proxyUrl,
+              cors: isExternalApiConfigured(),
+              url: apiUrl(selectedOption.proxyUrl),
             },
             {
               enableWorker: false,
@@ -549,7 +716,7 @@ export function LiveRoomModal({
     const poll = async () => {
       if (document.hidden) return;
       try {
-        const res = await fetch(`/api/live/status/${encodeURIComponent(handle)}?verify=0`);
+        const res = await fetch(apiUrl(`/api/live/status/${encodeURIComponent(handle)}?verify=0`));
         if (!res.ok) return;
         const data = (await res.json()) as { status?: TikTokLiveStatus };
         const st = data.status;
@@ -733,15 +900,101 @@ export function LiveRoomModal({
     void verifyAndLoadStreamInfo(current.handle, true);
   };
 
+  // Direct-DOM GPU drag gesture handlers (zero React re-renders during swipe)
+  const resetSwipeTransform = () => {
+    const layer = stageSwipeLayerRef.current;
+    if (!layer) return;
+    layer.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease';
+    layer.style.transform = 'translate3d(0, 0, 0)';
+    layer.style.opacity = '1';
+  };
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!canSwipe || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, textarea, [data-no-swipe]')) return;
+    dragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startX: e.clientX,
+      startTime: performance.now(),
+      lastY: e.clientY,
+      engaged: false,
+    };
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || !drag.active || drag.pointerId !== e.pointerId) return;
+    const dy = e.clientY - drag.startY;
+    const dx = e.clientX - drag.startX;
+    drag.lastY = e.clientY;
+
+    if (!drag.engaged) {
+      if (Math.abs(dy) < 10 && Math.abs(dx) < 10) return;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        drag.active = false;
+        return;
+      }
+      drag.engaged = true;
+      setShowSwipeHint(false);
+    }
+
+    const layer = stageSwipeLayerRef.current;
+    if (layer) {
+      const clamped = Math.max(-160, Math.min(160, dy * 0.72));
+      const fade = Math.max(0.55, 1 - Math.abs(clamped) / 360);
+      layer.style.transition = 'none';
+      layer.style.transform = `translate3d(0, ${clamped}px, 0)`;
+      layer.style.opacity = String(fade);
+    }
+  };
+
+  const handleStagePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    dragStateRef.current = null;
+    if (!drag || !drag.engaged) {
+      resetSwipeTransform();
+      return;
+    }
+    const dy = e.clientY - drag.startY;
+    const dt = Math.max(16, performance.now() - drag.startTime);
+    const velocity = Math.abs(dy) / dt;
+    const shouldSwitch = Math.abs(dy) >= 60 || (Math.abs(dy) >= 28 && velocity >= 0.45);
+
+    const layer = stageSwipeLayerRef.current;
+    if (layer) {
+      layer.style.transition = 'none';
+      layer.style.transform = 'translate3d(0, 0, 0)';
+      layer.style.opacity = '1';
+    }
+
+    if (shouldSwitch) {
+      navigateLive(dy < 0 ? 'next' : 'prev');
+    } else {
+      resetSwipeTransform();
+    }
+  };
+
+  const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (!canSwipe) return;
+    if (Math.abs(e.deltaY) < 28 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    const now = Date.now();
+    if (now - wheelLockRef.current < 550) return;
+    wheelLockRef.current = now;
+    navigateLive(e.deltaY > 0 ? 'next' : 'prev');
+  };
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`@${current.handle} canlı yayın`}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 backdrop-blur-md p-0 md:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-0 md:p-4"
     >
       <div
-        className={`relative flex h-full w-full flex-col md:flex-row overflow-hidden bg-[#050507] md:rounded-3xl md:border md:border-white/[0.12] shadow-2xl transition-all duration-200 ${
+        className={`relative flex h-full w-full flex-col md:flex-row overflow-hidden bg-[#050507] md:rounded-3xl md:border md:border-white/[0.12] shadow-2xl transition-[max-width] duration-200 ${
           showChat
             ? chatExpanded
               ? 'md:h-[min(92dvh,820px)] md:max-w-[980px]'
@@ -749,15 +1002,31 @@ export function LiveRoomModal({
             : 'md:h-[min(92dvh,800px)] md:max-w-[440px]'
         }`}
       >
-        {/* LEFT / TOP: REAL 9:16 LIVE VIDEO PLAYER STAGE */}
+        {/* LEFT / TOP: REAL 9:16 LIVE VIDEO PLAYER STAGE (GPU-accelerated vertical swipe) */}
         <div
           ref={stageContainerRef}
-          className={`relative flex flex-col overflow-hidden bg-[#050507] ${
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerEnd}
+          onPointerCancel={handleStagePointerEnd}
+          onWheel={handleStageWheel}
+          className={`relative flex flex-col overflow-hidden bg-[#050507] touch-none select-none gpu-layer ${
             showChat
               ? chatExpanded
                 ? 'h-[35dvh] md:h-full md:flex-1 md:min-w-[340px]'
                 : 'h-[58dvh] md:h-full md:w-[440px] md:shrink-0'
               : 'h-full w-full'
+          }`}
+        >
+        <div
+          ref={stageSwipeLayerRef}
+          key={swipeTransitionKey}
+          className={`relative flex h-full w-full flex-col gpu-layer ${
+            swipeDir === 'next'
+              ? 'animate-live-slide-up'
+              : swipeDir === 'prev'
+              ? 'animate-live-slide-down'
+              : ''
           }`}
         >
         {/* REAL 9:16 LIVE VIDEO ELEMENT — never replaced by a fake static cover */}
@@ -766,7 +1035,7 @@ export function LiveRoomModal({
             ref={videoRef}
             playsInline
             muted={isMuted}
-            className={`h-full w-full object-contain bg-black transition-opacity duration-300 ${
+            className={`h-full w-full object-contain bg-black transition-opacity duration-200 gpu-layer ${
               playerState === 'playing' ? 'opacity-100' : 'opacity-0'
             }`}
           />
@@ -800,6 +1069,13 @@ export function LiveRoomModal({
               <span className="inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[11px] font-mono-tabular font-semibold text-white border border-white/10">
                 <Eye className="h-3.5 w-3.5 text-[#FCA5A5]" />
                 {formatCompactNumber(current.viewerCount)}
+              </span>
+            )}
+
+            {current.isLive && playerState !== 'ended' && liveLikeCount !== null && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[11px] font-mono-tabular font-semibold text-white border border-white/10">
+                <Heart className="h-3.5 w-3.5 text-[#F472B6]" />
+                {formatCompactNumber(liveLikeCount)}
               </span>
             )}
 
@@ -918,6 +1194,13 @@ export function LiveRoomModal({
           </div>
         </div>
 
+        {/* Real-time PK battle score overlay on video stage */}
+        {pkState && current.isLive && playerState !== 'ended' && (
+          <div className="relative z-20 px-4 -mt-1">
+            <LivePkScoreBar pk={pkState} />
+          </div>
+        )}
+
         {/* Center Status / Loading / Honest Error Overlay */}
         <div className="relative z-20 flex flex-1 flex-col items-center justify-center px-6 text-center pointer-events-none">
           {(playerState === 'verifying' || playerState === 'loading' || playerState === 'retrying') && (
@@ -943,7 +1226,7 @@ export function LiveRoomModal({
                 setAudioBlocked(false);
                 audioManager.activate(liveElementId, { autoplay: true, muted: false });
               }}
-              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-black/80 border border-[#38BDF8]/60 px-4 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur-md"
+              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-black/90 border border-[#38BDF8]/60 px-4 py-2 text-xs font-semibold text-white shadow-xl"
             >
               <Volume2 className="h-4 w-4 text-[#38BDF8]" />
               Sesi açmak için dokun
@@ -991,6 +1274,43 @@ export function LiveRoomModal({
           )}
         </div>
 
+        {/* Floating right-edge vertical swipe controls & queue counter */}
+        {canSwipe && (
+          <div
+            data-no-swipe="true"
+            className="absolute right-3 top-1/2 -translate-y-1/2 z-30 flex flex-col items-center gap-1.5"
+          >
+            <button
+              type="button"
+              onClick={() => navigateLive('prev')}
+              aria-label="Önceki canlı yayın"
+              title="Önceki yayın (↑)"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/80 text-white hover:border-[#38BDF8]/70 hover:bg-black active:scale-95 transition-transform duration-150"
+            >
+              <ChevronUp className="h-4.5 w-4.5" />
+            </button>
+            <span className="rounded-md bg-black/80 border border-white/10 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold text-zinc-200">
+              {currentIndex + 1}/{swipeableList.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => navigateLive('next')}
+              aria-label="Sonraki canlı yayın"
+              title="Sonraki yayın (↓)"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/80 text-white hover:border-[#38BDF8]/70 hover:bg-black active:scale-95 transition-transform duration-150"
+            >
+              <ChevronDown className="h-4.5 w-4.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Brief first-open swipe hint */}
+        {canSwipe && showSwipeHint && playerState === 'playing' && (
+          <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 rounded-full border border-white/15 bg-black/75 px-3 py-1 text-[10px] font-medium text-zinc-200">
+            ↑↓ Kaydırarak yayın değiştir
+          </div>
+        )}
+
         {/* Bottom Stream Info & Actions */}
         <div className="relative z-20 p-4 sm:p-5 space-y-3">
           {/* Creator row */}
@@ -1006,7 +1326,7 @@ export function LiveRoomModal({
             >
               {current.avatarProxyUrl ? (
                 <img
-                  src={current.avatarProxyUrl}
+                  src={apiUrl(current.avatarProxyUrl)}
                   alt={displayName}
                   referrerPolicy="no-referrer"
                   className={`h-10 w-10 rounded-full object-cover shrink-0 ${
@@ -1050,7 +1370,7 @@ export function LiveRoomModal({
                     : '720p'}
                 </button>
                 {showQualityMenu && (
-                  <div className="absolute right-0 bottom-full mb-2 w-48 rounded-xl border border-white/[0.14] bg-[#0E0E16]/95 p-1.5 shadow-2xl backdrop-blur-md z-30">
+                  <div className="absolute right-0 bottom-full mb-2 w-48 rounded-xl border border-white/[0.14] bg-[#0E0E16]/98 p-1.5 shadow-2xl z-30">
                     {(
                       [
                         { id: 'auto', label: 'Otomatik', enabled: true, note: 'Bağlantıya göre uyarlanır' },
@@ -1116,7 +1436,7 @@ export function LiveRoomModal({
               )}
 
               {activeRecordingForHandle ? (
-                <div className="rounded-2xl border border-[#EF4444]/60 bg-[#18070B]/95 p-2.5 shadow-xl backdrop-blur-md">
+                <div className="rounded-2xl border border-[#EF4444]/60 bg-[#18070B]/95 p-2.5 shadow-xl">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
@@ -1364,6 +1684,7 @@ export function LiveRoomModal({
           </div>
         </div>
         </div>
+        </div>
 
         {/* RIGHT / BOTTOM: INDEPENDENT REAL-TIME LIVE CHAT PANEL */}
         {showChat && (
@@ -1384,6 +1705,8 @@ export function LiveRoomModal({
                 setShowChat(false);
                 setChatExpanded(false);
               }}
+              onPkUpdate={setPkState}
+              onRoomMetaUpdate={handleRoomMetaUpdate}
             />
           </div>
         )}

@@ -141,6 +141,9 @@ export type LiveChatReasonCode =
   | 'no_official_chat_api'
   | 'chat_disabled_by_host'
   | 'stream_ended'
+  | 'waiting_for_live'
+  | 'connector_error'
+  | 'rate_limited'
   | 'access_forbidden'
   | 'network_error';
 
@@ -155,7 +158,38 @@ export interface LiveChatMessage {
   isHost: boolean;
   giftName?: string | null;
   giftCount?: number | null;
+  spamFlag?: boolean;
+  spamReason?: string | null;
+  moderationFlag?: boolean;
+  moderationCategory?: ModerationViolationCategory | null;
+  moderationSeverity?: ModerationSeverity | null;
+  moderationActionStatus?: ModerationActionStatus | null;
+  moderationReason?: string | null;
   timestamp: string;
+}
+
+export type LivePkPhase = 'started' | 'punish' | 'finished' | 'cancelled';
+
+export interface LivePkParticipant {
+  userId: string;
+  uniqueId: string;
+  nickname: string;
+  avatarProxyUrl: string | null;
+  score: number;
+  teamId?: string | null;
+  result?: 'win' | 'loss' | 'draw' | 'none';
+}
+
+export interface LivePkState {
+  active: boolean;
+  battleId: string;
+  phase: LivePkPhase;
+  participants: LivePkParticipant[];
+  totalScore: number;
+  startTimeMs: number | null;
+  endTimeMs: number | null;
+  durationSec: number | null;
+  updatedAt: string;
 }
 
 export interface LiveChatRoomMeta {
@@ -165,7 +199,126 @@ export interface LiveChatRoomMeta {
   enableChat: boolean | null;
   showLiveChat: boolean | null;
   viewerCount: number | null;
+  likeCount?: number | null;
+  pkActive?: boolean;
   officialUrl: string;
+  connectorActive?: boolean;
+  source?: 'tiktok_live_connector' | 'provider' | 'metadata_only';
+}
+
+export interface SpamViolationRecord {
+  id: string;
+  handle: string;
+  roomId: string | null;
+  userId: string | null;
+  uniqueId: string;
+  nickname: string;
+  sampleText: string;
+  normalizedText: string;
+  repeatCount: number;
+  windowMs: number;
+  reason: 'repeated_message_flood';
+  detectedAt: string;
+  actionTaken: 'alert_only';
+}
+
+export type ModerationViolationCategory =
+  | 'spam'
+  | 'profanity'
+  | 'harassment'
+  | 'scam_link'
+  | 'advertising'
+  | 'blacklisted_word'
+  | 'blacklisted_user';
+
+export type ModerationSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export type ModerationActionStatus =
+  | 'alert_only'
+  | 'applied'
+  | 'unsupported_no_api_permission'
+  | 'failed'
+  | 'skipped_exempt'
+  | 'skipped_duplicate'
+  | 'skipped_disabled'
+  | 'disconnected_safe';
+
+export interface ModerationSettings {
+  enabled: boolean;
+  spamEnabled: boolean;
+  spamThreshold: number;
+  spamWindowMs: number;
+  spamMaxIntervening: number;
+  profanityEnabled: boolean;
+  linkAdEnabled: boolean;
+  autoPunishEnabled: boolean;
+  muteDurationMinutes: number;
+  punishmentCooldownSec: number;
+  aiClassifierEnabled: boolean;
+  bannedWords: string[];
+  whitelistUsers: string[];
+  blacklistUsers: string[];
+  updatedAt: string;
+}
+
+export interface ModerationCapabilityStatus {
+  officialMuteSupported: boolean;
+  officialProviderConfigured: boolean;
+  geminiServerKeyAvailable: boolean;
+  note: string;
+}
+
+export interface ModerationActionRecord {
+  id: string;
+  handle: string;
+  roomId: string | null;
+  userId: string | null;
+  uniqueId: string;
+  nickname: string;
+  messageId: string | null;
+  messageText: string;
+  normalizedText: string;
+  category: ModerationViolationCategory;
+  severity: ModerationSeverity;
+  reason: string;
+  confidence: number;
+  repeatCount: number | null;
+  targetAction: 'mute';
+  muteDurationMinutes: number;
+  actionStatus: ModerationActionStatus;
+  actionDetail: string;
+  officialApiSupported: boolean;
+  notifierSent: boolean;
+  detectedAt: string;
+}
+
+export interface ModerationUserHistorySummary {
+  handle: string;
+  uniqueId: string;
+  nickname: string;
+  totalViolations: number;
+  lastViolationAt: string;
+  lastCategory: ModerationViolationCategory;
+  lastMessage: string;
+  lastActionStatus: ModerationActionStatus;
+  activeCooldownUntil: string | null;
+  categories: Partial<Record<ModerationViolationCategory, number>>;
+}
+
+export interface ModerationStats {
+  totalEvaluatedMessages: number;
+  totalViolations: number;
+  byCategory: Partial<Record<ModerationViolationCategory, number>>;
+  byActionStatus: Partial<Record<ModerationActionStatus, number>>;
+  appliedCount: number;
+  unsupportedCount: number;
+  failedCount: number;
+  alertOnlyCount: number;
+  exemptSkippedCount: number;
+  duplicateSkippedCount: number;
+  safeModeActive: boolean;
+  connectedRooms: string[];
+  trackedUsers: number;
 }
 
 export interface TikTokUserProfile {
@@ -291,11 +444,20 @@ export interface LiveRecordingRecord {
   vcodec: string | null;
   acodec: string | null;
   audioSampleRate: number | null;
+  videoBitrate: number | null;
+  audioBitrate: number | null;
+  audioChannels: number | null;
   format: 'mp4';
   sourceFormat: 'hls' | 'flv';
   qualityRequested: RecordingQualityPref;
   qualityActual: string | null;
   targetQualityNote: string | null;
+  sessionGroupId: string | null;
+  partNumber: number;
+  parentRecordingId: string | null;
+  mergedFromIds: string[];
+  isMerged: boolean;
+  chunkCount: number;
   hasChatArchive: boolean;
   chatNote: string | null;
   errorMessage: string | null;
@@ -320,7 +482,9 @@ export interface RecordingNotificationItem {
     | 'archive_expiring'
     | 'moved_to_trash'
     | 'trash_expiring'
-    | 'purged';
+    | 'purged'
+    | 'merged'
+    | 'resumed';
   mode: 'manual' | 'auto';
   message: string;
   timestamp: string;
@@ -329,7 +493,10 @@ export interface RecordingNotificationItem {
 
 export interface RecordingSettings {
   autoRecordEnabled: boolean;
+  /** 0 means unlimited (continues until broadcast ends or storage limit is reached) */
   maxDurationMinutes: number;
+  /** Automatic safe chunk rotation interval in minutes for long broadcasts */
+  segmentChunkMinutes: number;
   maxStorageMb: number;
   defaultQuality: RecordingQualityPref;
   exemptManualFromAutoDelete: boolean;

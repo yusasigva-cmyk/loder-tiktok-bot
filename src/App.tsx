@@ -34,6 +34,7 @@ import type {
   UserSearchHistoryEntry,
   WatchHistoryEntry,
 } from './types.ts';
+import { apiUrl, oauthApiUrl } from './utils/api.ts';
 import { audioManager } from './utils/audioManager.ts';
 import { looksLikeTikTokUrl } from './utils/format.ts';
 import { readJsonResponse } from './utils/json.ts';
@@ -221,6 +222,7 @@ export default function App() {
   const [profileInitialTab, setProfileInitialTab] = useState<LibraryTab | undefined>(undefined);
   const [authStatus, setAuthStatus] = useState<TikTokAuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const seenRecNotifIdsRef = useRef<Set<string> | null>(null);
   const recSettingsRef = useRef<RecordingSettings | null>(null);
   const dbHydratedRef = useRef(false);
@@ -307,7 +309,7 @@ export default function App() {
 
       if (!silent) setCheckingFavoriteLives(true);
       try {
-        const res = await fetch('/api/live/check-batch', {
+        const res = await fetch(apiUrl('/api/live/check-batch'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -433,7 +435,7 @@ export default function App() {
     async (showLoader = false) => {
       if (showLoader) setRecordingsLoading(true);
       try {
-        const res = await fetch('/api/recordings');
+        const res = await fetch(apiUrl('/api/recordings'));
         if (!res.ok) return;
         const data = await readJsonResponse<{
           recordings?: LiveRecordingRecord[];
@@ -566,12 +568,18 @@ export default function App() {
   const fetchAuthStatus = useCallback(async () => {
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/auth/status', { credentials: 'include' });
-      if (!res.ok) return;
+      const res = await fetch(oauthApiUrl('/api/auth/status'), { credentials: 'include' });
+      if (!res.ok) {
+        setAuthError(`Render OAuth servisi HTTP ${res.status} döndü.`);
+        return;
+      }
       const data = await readJsonResponse<TikTokAuthStatus>(res);
       setAuthStatus(data);
+      setAuthError(null);
     } catch {
-      // silent transient failure
+      setAuthError(
+        'Render OAuth sunucusuna tarayıcıdan bağlanılamadı (CORS başlığı eksik veya sunucu yeniden dağıtılmadı). Güncel server.ts dosyasını Render’a deploy edin.'
+      );
     } finally {
       setAuthLoading(false);
     }
@@ -580,7 +588,22 @@ export default function App() {
   useEffect(() => {
     void fetchRecordingsState(true);
     void fetchAuthStatus();
-  }, [fetchRecordingsState, fetchAuthStatus]);
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const authOutcome = params.get('tiktok_auth');
+      if (authOutcome === 'success' || authOutcome === 'error') {
+        if (authOutcome === 'success') {
+          showToast('TikTok hesabınız başarıyla bağlandı.');
+        } else {
+          setAuthError('TikTok girişi tamamlanamadı. Lütfen tekrar deneyin.');
+        }
+        params.delete('tiktok_auth');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    }
+  }, [fetchRecordingsState, fetchAuthStatus, showToast]);
 
   // Immediately refresh recordings & auth when user returns to the app/tab
   useEffect(() => {
@@ -625,7 +648,7 @@ export default function App() {
   useEffect(() => {
     if (!dbHydratedRef.current) return;
     if (favoriteCreators.length === 0) return;
-    void fetch('/api/favorites/creators', {
+    void fetch(apiUrl('/api/favorites/creators'), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -651,7 +674,7 @@ export default function App() {
   const handleCheckAutoNow = useCallback(async () => {
     try {
       showToast('Favori yayıncılar kontrol ediliyor…');
-      const res = await fetch('/api/recordings/check-now', { method: 'POST' });
+      const res = await fetch(apiUrl('/api/recordings/check-now'), { method: 'POST' });
       if (!res.ok) {
         showToast('Kontrol sırasında hata oluştu.');
         return;
@@ -689,7 +712,7 @@ export default function App() {
           return { ...c, autoRecord: nextVal };
         })
       );
-      void fetch(`/api/favorites/creators/${encodeURIComponent(key)}/auto-record`, {
+      void fetch(apiUrl(`/api/favorites/creators/${encodeURIComponent(key)}/auto-record`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: nextVal }),
@@ -724,7 +747,7 @@ export default function App() {
       let liveStatus: TikTokLiveStatus | null = null;
 
       try {
-        const res = await fetch(`/api/live/status/${encodeURIComponent(clean)}?verify=0`);
+        const res = await fetch(apiUrl(`/api/live/status/${encodeURIComponent(clean)}?verify=0`));
         if (res.ok) {
           const data = (await res.json()) as { status?: TikTokLiveStatus };
           if (data.status) {
@@ -771,7 +794,7 @@ export default function App() {
         showToast('Uyarı: Mobil veri bağlantısı algılandı (Wi-Fi önerilir).');
       }
 
-      const res = await fetch('/api/recordings/start', {
+      const res = await fetch(apiUrl('/api/recordings/start'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ handle, quality, mode: 'manual', exemptFromAutoDelete }),
@@ -789,7 +812,7 @@ export default function App() {
 
   const handlePauseRecording = useCallback(
     async (id: string) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/pause`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/pause`), {
         method: 'POST',
       });
       if (!res.ok) {
@@ -804,7 +827,7 @@ export default function App() {
 
   const handleResumeRecording = useCallback(
     async (id: string) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/resume`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/resume`), {
         method: 'POST',
       });
       if (!res.ok) {
@@ -819,7 +842,7 @@ export default function App() {
 
   const handleStopRecording = useCallback(
     async (id: string): Promise<LiveRecordingRecord | null> => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/stop`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/stop`), {
         method: 'POST',
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -838,9 +861,64 @@ export default function App() {
     [fetchRecordingsState, showToast]
   );
 
+  const handleContinueRecording = useCallback(
+    async (id: string) => {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/continue`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        recording?: LiveRecordingRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.recording) {
+        showToast(data.error || 'Yeni kayıt parçası başlatılamadı.');
+        return;
+      }
+      showToast(
+        `@${data.recording.handle} Part ${data.recording.partNumber} kaydı kaldığı yerden başlatıldı.`
+      );
+      await fetchRecordingsState(false);
+    },
+    [fetchRecordingsState, showToast]
+  );
+
+  const handleMergeRecordings = useCallback(
+    async (opts: {
+      groupId?: string;
+      recordingIds?: string[];
+      customTitle?: string;
+      deleteSources?: boolean;
+    }) => {
+      showToast('Kayıt parçaları birleştiriliyor ve doğrulanıyor…');
+      const res = await fetch(apiUrl('/api/recordings/merge'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        recording?: LiveRecordingRecord;
+        method?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.recording) {
+        showToast(data.error || 'Parçalar birleştirilemedi.');
+        return;
+      }
+      showToast(
+        data.method === 'lossless_copy'
+          ? 'Parçalar kayıpsız olarak tek MP4 dosyasında birleştirildi.'
+          : 'Parçalar kalite uyarlamalı (H.264/AAC senkron) olarak tek MP4 dosyasında birleştirildi.'
+      );
+      await fetchRecordingsState(false);
+    },
+    [fetchRecordingsState, showToast]
+  );
+
   const handleRenameRecording = useCallback(
     async (id: string, title: string) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ customTitle: title }),
@@ -857,7 +935,7 @@ export default function App() {
 
   const handleToggleExemptRecording = useCallback(
     async (id: string, nextExempt: boolean) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ exemptFromAutoDelete: nextExempt }),
@@ -878,7 +956,7 @@ export default function App() {
 
   const handleMoveRecordingToTrash = useCallback(
     async (id: string) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/trash`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/trash`), {
         method: 'POST',
       });
       if (!res.ok) {
@@ -894,7 +972,7 @@ export default function App() {
 
   const handleRestoreRecordingFromTrash = useCallback(
     async (id: string) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/restore`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/restore`), {
         method: 'POST',
       });
       if (!res.ok) {
@@ -910,7 +988,7 @@ export default function App() {
 
   const handleDeleteRecording = useCallback(
     async (id: string) => {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}`), {
         method: 'DELETE',
       });
       if (!res.ok) {
@@ -928,7 +1006,7 @@ export default function App() {
     async (id: string) => {
       showToast('Kayıt FFmpeg ile doğrulanıyor ve onarılıyor…');
       try {
-        const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/repair`, {
+        const res = await fetch(apiUrl(`/api/recordings/${encodeURIComponent(id)}/repair`), {
           method: 'POST',
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -958,7 +1036,7 @@ export default function App() {
   const handleSyncRecordings = useCallback(async () => {
     setRecordingsLoading(true);
     try {
-      const res = await fetch('/api/recordings/sync', { method: 'POST' });
+      const res = await fetch(apiUrl('/api/recordings/sync'), { method: 'POST' });
       const data = (await res.json().catch(() => ({}))) as {
         recovered?: number;
         adopted?: number;
@@ -985,7 +1063,7 @@ export default function App() {
   const handleUpdateRecordingSettings = useCallback(
     async (partial: Partial<RecordingSettings>) => {
       try {
-        const res = await fetch('/api/recordings/settings', {
+        const res = await fetch(apiUrl('/api/recordings/settings'), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(partial),
@@ -1025,7 +1103,7 @@ export default function App() {
             : undefined;
         const excludeIds = append ? feedVideos.map((v) => v.id) : [];
 
-        const res = await fetch('/api/feed', {
+        const res = await fetch(apiUrl('/api/feed'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1091,7 +1169,7 @@ export default function App() {
         setSearchLoading(true);
         setActiveQueryLabel(targetQuery);
         try {
-          const res = await fetch('/api/video/inspect', {
+          const res = await fetch(apiUrl('/api/video/inspect'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: targetQuery }),
@@ -1132,7 +1210,7 @@ export default function App() {
 
       try {
         const excludeIds = append ? searchResults.map((v) => v.id) : [];
-        const res = await fetch('/api/search', {
+        const res = await fetch(apiUrl('/api/search'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1185,7 +1263,7 @@ export default function App() {
       setUserHasSearched(true);
 
       try {
-        const res = await fetch('/api/users/search', {
+        const res = await fetch(apiUrl('/api/users/search'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query: target }),
@@ -1402,7 +1480,7 @@ export default function App() {
     async (entry: LiveNotificationEntry) => {
       setLiveBannerAlert(null);
       try {
-        const res = await fetch(`/api/live/status/${encodeURIComponent(entry.handle)}`);
+        const res = await fetch(apiUrl(`/api/live/status/${encodeURIComponent(entry.handle)}`));
         if (res.ok) {
           const data = (await res.json()) as { status?: TikTokLiveStatus };
           if (data.status) {
@@ -1801,6 +1879,8 @@ export default function App() {
           onRestoreRecordingFromTrash={(id) => void handleRestoreRecordingFromTrash(id)}
           onDeleteRecordingPermanently={(id) => void handleDeleteRecording(id)}
           onRepairRecording={(id) => handleRepairRecording(id)}
+          onContinueRecording={(id) => handleContinueRecording(id)}
+          onMergeRecordings={(opts) => handleMergeRecordings(opts)}
           onSyncRecordings={() => void handleSyncRecordings()}
           onToast={showToast}
           onEnterLive={handleEnterLive}
@@ -1809,7 +1889,7 @@ export default function App() {
             setFavoriteCreators((prev) =>
               prev.filter((c) => c.handle.toLowerCase() !== handle.toLowerCase())
             );
-            void fetch(`/api/favorites/creators/${encodeURIComponent(handle.toLowerCase())}`, {
+            void fetch(apiUrl(`/api/favorites/creators/${encodeURIComponent(handle.toLowerCase())}`), {
               method: 'DELETE',
             }).catch(() => {});
             showToast(`@${handle} favori yayıncılardan çıkarıldı.`);
@@ -1849,9 +1929,12 @@ export default function App() {
           onRestoreRecordingFromTrash={(id) => void handleRestoreRecordingFromTrash(id)}
           onDeleteRecording={(id) => void handleDeleteRecording(id)}
           onRepairRecording={(id) => handleRepairRecording(id)}
+          onContinueRecording={(id) => handleContinueRecording(id)}
+          onMergeRecordings={(opts) => handleMergeRecordings(opts)}
           onSyncRecordings={() => void handleSyncRecordings()}
           authStatus={authStatus}
           authLoading={authLoading}
+          authError={authError}
           onRefreshAuthStatus={fetchAuthStatus}
           onToast={showToast}
           onUpdatePreferences={(next) => {

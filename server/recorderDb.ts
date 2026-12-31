@@ -16,7 +16,9 @@ const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const DATA_ROOT = path.resolve(__dirname, '..', 'data', 'recordings');
+const DEFAULT_DATA_ROOT = path.resolve(__dirname, '..', 'data', 'recordings');
+const envDataDir = (process.env.RECORDINGS_DATA_DIR || process.env.DATA_DIR || '').trim();
+export const DATA_ROOT = envDataDir ? path.resolve(envDataDir) : DEFAULT_DATA_ROOT;
 export const DB_PATH = path.join(DATA_ROOT, 'recorder.db');
 
 export const ARCHIVE_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -38,9 +40,10 @@ interface SqliteDatabase {
 
 export const DEFAULT_RECORDING_SETTINGS: RecordingSettings = {
   autoRecordEnabled: true, // Master switch ON; each creator's own toggle defaults to OFF (independent!)
-  maxDurationMinutes: 180,
-  maxStorageMb: 4096,
-  defaultQuality: '1080p', // Target 1080p 60fps lossless copy when source provides it
+  maxDurationMinutes: 0, // 0 = Unlimited (stops when broadcast ends or storage limit is reached)
+  segmentChunkMinutes: 30, // Safe rolling MPEG-TS chunks every 30 minutes
+  maxStorageMb: 8192,
+  defaultQuality: 'auto', // Always highest available verified source quality
   exemptManualFromAutoDelete: false,
   recordChatLog: true,
   wifiOnlyNotice: false,
@@ -162,12 +165,24 @@ function ensureDb(): SqliteDatabase {
     ['moov_fast_start', 'ALTER TABLE recordings ADD COLUMN moov_fast_start INTEGER NOT NULL DEFAULT 0'],
     ['audio_compatible', 'ALTER TABLE recordings ADD COLUMN audio_compatible INTEGER NOT NULL DEFAULT 0'],
     ['last_verified_at', 'ALTER TABLE recordings ADD COLUMN last_verified_at TEXT'],
+    ['video_bitrate', 'ALTER TABLE recordings ADD COLUMN video_bitrate INTEGER'],
+    ['audio_bitrate', 'ALTER TABLE recordings ADD COLUMN audio_bitrate INTEGER'],
+    ['audio_channels', 'ALTER TABLE recordings ADD COLUMN audio_channels INTEGER'],
+    ['session_group_id', 'ALTER TABLE recordings ADD COLUMN session_group_id TEXT'],
+    ['part_number', 'ALTER TABLE recordings ADD COLUMN part_number INTEGER NOT NULL DEFAULT 1'],
+    ['parent_recording_id', 'ALTER TABLE recordings ADD COLUMN parent_recording_id TEXT'],
+    ['merged_from_ids', "ALTER TABLE recordings ADD COLUMN merged_from_ids TEXT NOT NULL DEFAULT '[]'"],
+    ['is_merged', 'ALTER TABLE recordings ADD COLUMN is_merged INTEGER NOT NULL DEFAULT 0'],
+    ['chunk_count', 'ALTER TABLE recordings ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 1'],
   ];
   for (const [col, sql] of migrations) {
     if (!existingCols.has(col)) {
       instance.exec(sql);
     }
   }
+  instance.exec(
+    'CREATE INDEX IF NOT EXISTS idx_recordings_session_group ON recordings(session_group_id);'
+  );
 
   db = instance;
   migrateLegacyJsonIfNeeded(instance);
@@ -231,11 +246,20 @@ function migrateLegacyJsonIfNeeded(instance: SqliteDatabase): void {
             vcodec: typeof r.vcodec === 'string' ? r.vcodec : null,
             acodec: typeof r.acodec === 'string' ? r.acodec : null,
             audioSampleRate: typeof r.audioSampleRate === 'number' ? r.audioSampleRate : null,
+            videoBitrate: null,
+            audioBitrate: null,
+            audioChannels: null,
             format: 'mp4',
             sourceFormat: r.sourceFormat === 'flv' ? 'flv' : 'hls',
             qualityRequested: (r.qualityRequested as LiveRecordingRecord['qualityRequested']) || '1080p',
             qualityActual: typeof r.qualityActual === 'string' ? r.qualityActual : null,
             targetQualityNote: null,
+            sessionGroupId: r.id,
+            partNumber: 1,
+            parentRecordingId: null,
+            mergedFromIds: [],
+            isMerged: false,
+            chunkCount: 1,
             hasChatArchive: Boolean(r.hasChatArchive),
             chatNote: typeof r.chatNote === 'string' ? r.chatNote : null,
             errorMessage: typeof r.errorMessage === 'string' ? r.errorMessage : null,
@@ -349,11 +373,27 @@ function rowToRecord(row: Record<string, unknown>): LiveRecordingRecord {
     vcodec: row.vcodec ? String(row.vcodec) : null,
     acodec: row.acodec ? String(row.acodec) : null,
     audioSampleRate: typeof row.audio_sample_rate === 'number' ? row.audio_sample_rate : null,
+    videoBitrate: typeof row.video_bitrate === 'number' ? row.video_bitrate : null,
+    audioBitrate: typeof row.audio_bitrate === 'number' ? row.audio_bitrate : null,
+    audioChannels: typeof row.audio_channels === 'number' ? row.audio_channels : null,
     format: 'mp4',
     sourceFormat: row.source_format === 'flv' ? 'flv' : 'hls',
     qualityRequested: String(row.quality_requested || '1080p') as LiveRecordingRecord['qualityRequested'],
     qualityActual: row.quality_actual ? String(row.quality_actual) : null,
     targetQualityNote: row.target_quality_note ? String(row.target_quality_note) : null,
+    sessionGroupId: row.session_group_id ? String(row.session_group_id) : id,
+    partNumber: Number.isFinite(Number(row.part_number)) && Number(row.part_number) > 0 ? Number(row.part_number) : 1,
+    parentRecordingId: row.parent_recording_id ? String(row.parent_recording_id) : null,
+    mergedFromIds: (() => {
+      try {
+        const parsed = JSON.parse(String(row.merged_from_ids || '[]'));
+        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+      } catch {
+        return [];
+      }
+    })(),
+    isMerged: Boolean(row.is_merged),
+    chunkCount: Number.isFinite(Number(row.chunk_count)) && Number(row.chunk_count) > 0 ? Number(row.chunk_count) : 1,
     hasChatArchive: hasChat,
     chatNote: row.chat_note ? String(row.chat_note) : null,
     errorMessage: row.error_message ? String(row.error_message) : null,
@@ -371,6 +411,8 @@ export function upsertRecordingRow(
 ): void {
   const database = ensureDb();
   const hasThumb = Boolean(r.thumbUrl);
+  const groupId = r.sessionGroupId || r.id;
+  const mergedJson = JSON.stringify(Array.isArray(r.mergedFromIds) ? r.mergedFromIds : []);
   database
     .prepare(
       `INSERT INTO recordings (
@@ -379,8 +421,11 @@ export function upsertRecordingRow(
         trashed_at, purge_at, exempt_from_auto_delete, sha256, integrity_verified,
         playable, moov_fast_start, audio_compatible, last_verified_at,
         network_interrupted, duration_sec, file_size_bytes, resolution, width, height, fps,
-        vcodec, acodec, audio_sample_rate, format, source_format, quality_requested,
-        quality_actual, target_quality_note, has_chat_archive, chat_note, error_message,
+        vcodec, acodec, audio_sample_rate, video_bitrate, audio_bitrate, audio_channels,
+        format, source_format, quality_requested,
+        quality_actual, target_quality_note,
+        session_group_id, part_number, parent_recording_id, merged_from_ids, is_merged, chunk_count,
+        has_chat_archive, chat_note, error_message,
         warning_message, has_thumb, archive_warned_2h, trash_warned_24h
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?,
@@ -389,7 +434,10 @@ export function upsertRecordingRow(
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?,
         ?, ?, COALESCE(?, 0), COALESCE(?, 0)
       )
       ON CONFLICT(id) DO UPDATE SET
@@ -427,11 +475,20 @@ export function upsertRecordingRow(
         vcodec = excluded.vcodec,
         acodec = excluded.acodec,
         audio_sample_rate = excluded.audio_sample_rate,
+        video_bitrate = excluded.video_bitrate,
+        audio_bitrate = excluded.audio_bitrate,
+        audio_channels = excluded.audio_channels,
         format = excluded.format,
         source_format = excluded.source_format,
         quality_requested = excluded.quality_requested,
         quality_actual = excluded.quality_actual,
         target_quality_note = excluded.target_quality_note,
+        session_group_id = excluded.session_group_id,
+        part_number = excluded.part_number,
+        parent_recording_id = excluded.parent_recording_id,
+        merged_from_ids = excluded.merged_from_ids,
+        is_merged = excluded.is_merged,
+        chunk_count = excluded.chunk_count,
         has_chat_archive = excluded.has_chat_archive,
         chat_note = excluded.chat_note,
         error_message = excluded.error_message,
@@ -476,11 +533,20 @@ export function upsertRecordingRow(
       r.vcodec,
       r.acodec,
       r.audioSampleRate,
+      r.videoBitrate,
+      r.audioBitrate,
+      r.audioChannels,
       r.format,
       r.sourceFormat,
       r.qualityRequested,
       r.qualityActual,
       r.targetQualityNote,
+      groupId,
+      r.partNumber || 1,
+      r.parentRecordingId || null,
+      mergedJson,
+      r.isMerged ? 1 : 0,
+      r.chunkCount || 1,
       r.hasChatArchive ? 1 : 0,
       r.chatNote,
       r.errorMessage,
@@ -491,6 +557,23 @@ export function upsertRecordingRow(
       flags?.archiveWarned2h !== undefined ? (flags.archiveWarned2h ? 1 : 0) : null,
       flags?.trashWarned24h !== undefined ? (flags.trashWarned24h ? 1 : 0) : null
     );
+}
+
+export function getRecordingsBySessionGroup(groupId: string): LiveRecordingRecord[] {
+  const rows = ensureDb()
+    .prepare(
+      `SELECT * FROM recordings
+       WHERE session_group_id = ? OR id = ?
+       ORDER BY part_number ASC, started_at ASC`
+    )
+    .all(groupId, groupId);
+  return rows.map(rowToRecord);
+}
+
+export function setRecordingSessionGroup(id: string, groupId: string, partNumber: number): void {
+  ensureDb()
+    .prepare('UPDATE recordings SET session_group_id = ?, part_number = ? WHERE id = ?')
+    .run(groupId, partNumber, id);
 }
 
 export function getAllRecordingRows(): Array<{

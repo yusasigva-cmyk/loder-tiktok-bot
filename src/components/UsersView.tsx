@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { TikTokLiveStatus, TikTokUserProfile, UserSearchHistoryEntry } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { formatCompactNumber, isSafeExternalUrl } from '../utils/format.ts';
 
 interface UsersViewProps {
@@ -152,7 +153,7 @@ export function UsersView({
                   >
                     {item.avatarProxyUrl ? (
                       <img
-                        src={item.avatarProxyUrl}
+                        src={apiUrl(item.avatarProxyUrl)}
                         alt=""
                         referrerPolicy="no-referrer"
                         className="h-4 w-4 rounded-full object-cover"
@@ -256,7 +257,7 @@ export function UsersView({
                         <div className="relative shrink-0">
                           {showImg ? (
                             <img
-                              src={profile.avatarProxyUrl || undefined}
+                              src={apiUrl(profile.avatarProxyUrl || '') || undefined}
                               alt={profile.nickname}
                               referrerPolicy="no-referrer"
                               onError={() => markAvatarError(profile.handle)}

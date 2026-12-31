@@ -16,6 +16,7 @@ import {
   Wifi,
   XCircle,
 } from 'lucide-react';
+import { apiUrl } from '../utils/api.ts';
 import type {
   DownloadHistoryEntry,
   LiveNotificationEntry,
@@ -32,11 +33,14 @@ import type {
 import { formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
 import { formatBytes } from '../utils/storage.ts';
 import { RecordingsArchiveView } from './RecordingsArchiveView.tsx';
+import { AccountLoginCard } from './AccountLoginCard.tsx';
+import { ModerationPanel } from './ModerationPanel.tsx';
 import { TikTokAccountCard } from './TikTokAccountCard.tsx';
 
 export type LibraryTab =
   | 'favorites'
   | 'recordings'
+  | 'moderation'
   | 'watch'
   | 'downloads'
   | 'searches'
@@ -69,9 +73,17 @@ interface ProfileLibraryViewProps {
   onRestoreRecordingFromTrash: (id: string) => void;
   onDeleteRecording: (id: string) => void;
   onRepairRecording?: (id: string) => Promise<void> | void;
+  onContinueRecording?: (id: string) => Promise<void> | void;
+  onMergeRecordings?: (opts: {
+    groupId?: string;
+    recordingIds?: string[];
+    customTitle?: string;
+    deleteSources?: boolean;
+  }) => Promise<void> | void;
   onSyncRecordings?: () => void;
   authStatus: TikTokAuthStatus | null;
   authLoading: boolean;
+  authError?: string | null;
   onRefreshAuthStatus: () => Promise<void>;
   onToast: (msg: string) => void;
   onUpdatePreferences: (next: UserPreferences) => void;
@@ -113,9 +125,12 @@ export function ProfileLibraryView({
   onRestoreRecordingFromTrash,
   onDeleteRecording,
   onRepairRecording,
+  onContinueRecording,
+  onMergeRecordings,
   onSyncRecordings,
   authStatus,
   authLoading,
+  authError = null,
   onRefreshAuthStatus,
   onToast,
   onUpdatePreferences,
@@ -130,6 +145,7 @@ export function ProfileLibraryView({
   onClearAllData,
 }: ProfileLibraryViewProps) {
   const [tab, setTab] = useState<LibraryTab>(initialTab || 'favorites');
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
@@ -165,11 +181,39 @@ export function ProfileLibraryView({
       label: 'Kayıtlarım',
       count: recordings.length + activeRecordings.length,
     },
+    { id: 'moderation', label: 'AI Moderatör' },
     { id: 'watch', label: 'İzleme Geçmişi', count: watchHistory.length },
     { id: 'downloads', label: 'İndirmeler', count: downloadHistory.length },
     { id: 'searches', label: 'Kayıtlı Aramalar', count: savedSearches.length },
     { id: 'settings', label: 'Tercihler' },
   ];
+
+  const handleDownloadBackupZip = async () => {
+    if (downloadingBackup) return;
+    setDownloadingBackup(true);
+    try {
+      const res = await fetch(apiUrl('/api/backup/zip'), { cache: 'no-store' });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        onToast(err.error || 'ZIP yedeği indirilemedi.');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'loder-tiktok-bot-backup.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      onToast('Proje ZIP yedeği indiriliyor.');
+    } catch {
+      onToast('ZIP yedeği indirilirken bağlantı hatası oluştu.');
+    } finally {
+      setDownloadingBackup(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#050507] pt-20 pb-28">
@@ -183,19 +227,32 @@ export function ProfileLibraryView({
               Favori videolarınız, izleme ve indirme geçmişiniz ile oynatma tercihleriniz bu cihazda saklanır.
             </p>
           </div>
-          <div className="flex items-center gap-4 text-xs font-mono-tabular text-zinc-400">
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular text-zinc-400">
             <span>{favorites.length} favori</span>
             <span aria-hidden="true">·</span>
             <span>{watchHistory.length} izlendi</span>
             <span aria-hidden="true">·</span>
             <span>{downloadHistory.length} indirme</span>
+            <button
+              type="button"
+              onClick={() => void handleDownloadBackupZip()}
+              disabled={downloadingBackup}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#38BDF8]/40 bg-[#38BDF8]/12 px-3 py-1.5 text-xs font-semibold text-[#7DD3FC] hover:bg-[#38BDF8]/20 hover:text-white disabled:opacity-50 transition-colors"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {downloadingBackup ? 'Hazırlanıyor…' : 'Proje Yedeği (.zip)'}
+            </button>
           </div>
         </div>
+
+        {/* Quick LODER Account Sign-In (Google via Firebase Auth) */}
+        <AccountLoginCard onToast={onToast} />
 
         {/* Official TikTok OAuth 2.0 Account Card */}
         <TikTokAccountCard
           authStatus={authStatus}
           isLoading={authLoading}
+          connectionError={authError}
           onRefreshStatus={onRefreshAuthStatus}
           onToast={onToast}
         />
@@ -242,7 +299,7 @@ export function ProfileLibraryView({
                     >
                       {video.thumbnailProxyUrl || video.thumbnailUrl ? (
                         <img
-                          src={video.thumbnailProxyUrl || video.thumbnailUrl || undefined}
+                          src={apiUrl(video.thumbnailProxyUrl || video.thumbnailUrl || '') || undefined}
                           alt={video.title}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -301,9 +358,16 @@ export function ProfileLibraryView({
               onRestoreFromTrash={onRestoreRecordingFromTrash}
               onDelete={onDeleteRecording}
               onRepair={onRepairRecording}
+              onContinuePart={onContinueRecording}
+              onMergeParts={onMergeRecordings}
               onSync={onSyncRecordings}
               onToast={onToast}
             />
+          )}
+
+          {/* AI Moderator System */}
+          {tab === 'moderation' && (
+            <ModerationPanel onToast={onToast} />
           )}
 
           {/* Watch History */}
@@ -343,7 +407,7 @@ export function ProfileLibraryView({
                     >
                       {entry.video.thumbnailProxyUrl || entry.video.thumbnailUrl ? (
                         <img
-                          src={entry.video.thumbnailProxyUrl || entry.video.thumbnailUrl || undefined}
+                          src={apiUrl(entry.video.thumbnailProxyUrl || entry.video.thumbnailUrl || '') || undefined}
                           alt={entry.video.title}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -396,7 +460,7 @@ export function ProfileLibraryView({
                       <div className="flex items-center gap-3 min-w-0">
                         {d.thumbnailProxyUrl ? (
                           <img
-                            src={d.thumbnailProxyUrl}
+                            src={apiUrl(d.thumbnailProxyUrl)}
                             alt=""
                             referrerPolicy="no-referrer"
                             className="h-14 w-9 rounded-md object-cover shrink-0 bg-black"
@@ -792,7 +856,7 @@ export function ProfileLibraryView({
                   <div>
                     <p className="text-sm font-medium text-white">Maksimum Tek Kayıt Süresi</p>
                     <p className="text-xs text-zinc-400">
-                      Süre dolduğunda kayıt güvenle kapatılır ve MP4 olarak arşivlenir.
+                      Sınırsız seçildiğinde yayın bitene veya depolama dolana kadar güvenli parçalar halinde devam eder.
                     </p>
                   </div>
                   <select
@@ -802,13 +866,35 @@ export function ProfileLibraryView({
                     }
                     className="rounded-lg border border-white/[0.12] bg-[#14141E] px-3 py-2 text-xs text-white focus:border-[#EF4444] focus:outline-none"
                   >
-                    <option value={15}>15 Dakika</option>
+                    <option value={0}>Sınırsız (Önerilen)</option>
                     <option value={30}>30 Dakika</option>
                     <option value={60}>1 Saat</option>
                     <option value={120}>2 Saat</option>
                     <option value={180}>3 Saat</option>
-                    <option value={240}>4 Saat</option>
                     <option value={360}>6 Saat</option>
+                    <option value={720}>12 Saat</option>
+                    <option value={1440}>24 Saat</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 border-t border-white/[0.06] pt-4">
+                  <div>
+                    <p className="text-sm font-medium text-white">Güvenli Parça Döndürme Aralığı</p>
+                    <p className="text-xs text-zinc-400">
+                      Uzun yayınlarda çökme veya kesintiye karşı kaydı bağımsız parçalara böler.
+                    </p>
+                  </div>
+                  <select
+                    value={recordingSettings.segmentChunkMinutes || 30}
+                    onChange={(e) =>
+                      onUpdateRecordingSettings({ segmentChunkMinutes: Number(e.target.value) })
+                    }
+                    className="rounded-lg border border-white/[0.12] bg-[#14141E] px-3 py-2 text-xs text-white focus:border-[#EF4444] focus:outline-none"
+                  >
+                    <option value={10}>10 Dakika</option>
+                    <option value={15}>15 Dakika</option>
+                    <option value={30}>30 Dakika (Önerilen)</option>
+                    <option value={60}>60 Dakika</option>
                   </select>
                 </div>
 

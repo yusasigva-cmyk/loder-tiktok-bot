@@ -9,9 +9,11 @@ import {
   FileText,
   Film,
   HardDrive,
+  Layers,
   Loader2,
   Pause,
   Play,
+  PlayCircle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -19,6 +21,7 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Users,
   Wrench,
 } from 'lucide-react';
 import type { LiveRecordingRecord, RecordingStage, StorageStatusInfo } from '../types.ts';
@@ -26,6 +29,7 @@ import {
   isRecordingReady,
   loadDownloadedRecordingMap,
 } from '../utils/downloadedTracker.ts';
+import { apiUrl } from '../utils/api.ts';
 import { formatTurkishDate } from '../utils/format.ts';
 import { formatBytes, formatDuration } from '../utils/storage.ts';
 import { RecordingPlayerModal } from './RecordingPlayerModal.tsx';
@@ -51,6 +55,13 @@ interface RecordingsArchiveViewProps {
   onRestoreFromTrash?: (id: string) => void;
   onDelete: (id: string) => void; // Permanent delete
   onRepair?: (id: string) => Promise<void> | void;
+  onContinuePart?: (id: string) => Promise<void> | void;
+  onMergeParts?: (opts: {
+    groupId?: string;
+    recordingIds?: string[];
+    customTitle?: string;
+    deleteSources?: boolean;
+  }) => Promise<void> | void;
   onSync?: () => void;
   onToast: (msg: string) => void;
 }
@@ -76,6 +87,19 @@ function formatTimeRange(startIso: string, endIso: string | null): string {
   } catch {
     return '';
   }
+}
+
+function formatClockOffset(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
+}
+
+function formatBitrateMbps(bps: number | null): string | null {
+  if (!bps || bps <= 0) return null;
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  return `${Math.round(bps / 1000)} kbps`;
 }
 
 function formatRemaining(targetIso: string | null, nowMs: number): {
@@ -133,17 +157,22 @@ export function RecordingsArchiveView({
   onRestoreFromTrash,
   onDelete,
   onRepair,
+  onContinuePart,
+  onMergeParts,
   onSync,
   onToast,
 }: RecordingsArchiveViewProps) {
   const [innerTab, setInnerTab] = useState<'archive' | 'trash'>(
     section === 'trash' ? 'trash' : 'archive'
   );
+  const [archiveMode, setArchiveMode] = useState<'list' | 'creators'>('list');
   const [search, setSearch] = useState('');
   const [creatorFilter, setCreatorFilter] = useState('all');
   const [sortBy, setSortBy] = useState<ArchiveSort>('newest');
   const [playingRecId, setPlayingRecId] = useState<string | null>(null);
   const [repairingId, setRepairingId] = useState<string | null>(null);
+  const [continuingId, setContinuingId] = useState<string | null>(null);
+  const [mergingGroupId, setMergingGroupId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null);
@@ -179,7 +208,128 @@ export function RecordingsArchiveView({
     }
   };
 
+  const handleContinueClick = async (id: string) => {
+    if (!onContinuePart) return;
+    setContinuingId(id);
+    try {
+      await onContinuePart(id);
+    } finally {
+      setContinuingId(null);
+    }
+  };
+
+  const handleMergeGroupClick = async (groupId: string, ids: string[]) => {
+    if (!onMergeParts) return;
+    setMergingGroupId(groupId);
+    try {
+      await onMergeParts({ groupId, recordingIds: ids });
+    } finally {
+      setMergingGroupId(null);
+    }
+  };
+
   const currentList = activeView === 'trash' ? trash : recordings;
+
+  // Group multi-part broadcast sessions (2+ non-merged parts sharing sessionGroupId)
+  const multiPartSessions = useMemo(() => {
+    if (activeView !== 'archive') return [];
+    const map = new Map<string, LiveRecordingRecord[]>();
+    for (const r of recordings) {
+      if (r.isMerged) continue;
+      const gId = r.sessionGroupId || r.id;
+      const arr = map.get(gId) || [];
+      arr.push(r);
+      map.set(gId, arr);
+    }
+    return Array.from(map.entries())
+      .filter(([, parts]) => parts.length >= 2)
+      .map(([groupId, parts]) => {
+        const ordered = [...parts].sort((a, b) => {
+          if ((a.partNumber || 1) !== (b.partNumber || 1)) return (a.partNumber || 1) - (b.partNumber || 1);
+          return new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime();
+        });
+        let cursor = 0;
+        const timeline = ordered.map((p, idx) => {
+          const startOff = cursor;
+          cursor += Math.max(0, p.durationSec || 0);
+          return {
+            rec: p,
+            label: `Part ${p.partNumber || idx + 1}`,
+            range: `${formatClockOffset(startOff)} – ${formatClockOffset(cursor)}`,
+          };
+        });
+        const totalSec = cursor;
+        const totalBytes = ordered.reduce((s, p) => s + (p.fileSizeBytes || 0), 0);
+        return {
+          groupId,
+          handle: ordered[0].handle,
+          nickname: ordered[0].nickname,
+          avatarProxyUrl: ordered[0].avatarProxyUrl,
+          parts: ordered,
+          timeline,
+          totalSec,
+          totalBytes,
+          allReady: ordered.every((p) => isRecordingReady(p)),
+        };
+      });
+  }, [activeView, recordings]);
+
+  // Creator-based archive folders
+  const creatorArchives = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        handle: string;
+        nickname: string;
+        avatarProxyUrl: string | null;
+        count: number;
+        totalDurationSec: number;
+        totalBytes: number;
+        bestResolution: string | null;
+        bestAudio: string | null;
+        latestAt: string;
+      }
+    >();
+    for (const r of currentList) {
+      const key = r.handle.toLowerCase();
+      const prev = map.get(key);
+      const resArea = (r.width || 0) * (r.height || 0);
+      const prevArea = (() => {
+        if (!prev?.bestResolution) return 0;
+        const m = prev.bestResolution.match(/^(\d+)x(\d+)$/i);
+        return m ? Number(m[1]) * Number(m[2]) : 0;
+      })();
+      const audioLabel = r.audioSampleRate
+        ? `${(r.acodec || 'AAC').toUpperCase()} ${Math.round(r.audioSampleRate / 1000)}kHz${r.audioBitrate ? ` · ${Math.round(r.audioBitrate / 1000)} kbps` : ''}`
+        : null;
+      if (!prev) {
+        map.set(key, {
+          handle: r.handle,
+          nickname: r.nickname,
+          avatarProxyUrl: r.avatarProxyUrl,
+          count: 1,
+          totalDurationSec: r.durationSec || 0,
+          totalBytes: r.fileSizeBytes || 0,
+          bestResolution: r.resolution || null,
+          bestAudio: audioLabel,
+          latestAt: r.startedAt,
+        });
+      } else {
+        prev.count += 1;
+        prev.totalDurationSec += r.durationSec || 0;
+        prev.totalBytes += r.fileSizeBytes || 0;
+        if (resArea > prevArea && r.resolution) prev.bestResolution = r.resolution;
+        if (!prev.bestAudio && audioLabel) prev.bestAudio = audioLabel;
+        if (new Date(r.startedAt).getTime() > new Date(prev.latestAt).getTime()) {
+          prev.latestAt = r.startedAt;
+          if (r.avatarProxyUrl) prev.avatarProxyUrl = r.avatarProxyUrl;
+        }
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.latestAt).getTime() - new Date(a.latestAt).getTime()
+    );
+  }, [currentList]);
 
   const creators = useMemo(() => {
     const s = new Set<string>();
@@ -220,7 +370,8 @@ export function RecordingsArchiveView({
   }, [currentList, search, creatorFilter, sortBy]);
 
   const handleShare = async (rec: LiveRecordingRecord) => {
-    const shareUrl = `${window.location.origin}${rec.downloadUrl}`;
+    const resolved = apiUrl(rec.downloadUrl);
+    const shareUrl = /^https?:\/\//i.test(resolved) ? resolved : `${window.location.origin}${resolved}`;
     try {
       if (typeof navigator.share === 'function') {
         await navigator.share({
@@ -373,6 +524,8 @@ export function RecordingsArchiveView({
                   </div>
                   <p className="mt-1 text-[11px] font-mono-tabular text-zinc-300">
                     Süre: {formatDuration(rec.durationSec)} · Boyut: {formatBytes(rec.fileSizeBytes)}
+                    {rec.chunkCount > 1 ? ` · ${rec.chunkCount} parça` : ''}
+                    {rec.partNumber > 1 ? ` · Part ${rec.partNumber}` : ''}
                   </p>
                 </div>
 
@@ -407,9 +560,112 @@ export function RecordingsArchiveView({
         </section>
       )}
 
-      {/* Filters & Search */}
+      {/* Multi-part Broadcast Sessions (Resume & Merge Timeline) */}
+      {activeView === 'archive' && multiPartSessions.length > 0 && (
+        <section className="space-y-2.5">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-[#7DD3FC] flex items-center gap-1.5">
+            <Layers className="h-3.5 w-3.5 text-[#38BDF8]" />
+            Çok Parçalı Yayın Oturumları ({multiPartSessions.length})
+          </h3>
+          <div className="space-y-2.5">
+            {multiPartSessions.map((sess) => {
+              const isMerging = mergingGroupId === sess.groupId;
+              return (
+                <div
+                  key={sess.groupId}
+                  className="rounded-2xl border border-[#38BDF8]/35 bg-[#0A131C] p-3.5 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {sess.avatarProxyUrl && (
+                        <img
+                          src={apiUrl(sess.avatarProxyUrl)}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="h-6 w-6 rounded-full object-cover border border-white/15 shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-white truncate">
+                          @{sess.handle} · {sess.parts.length} Parça
+                        </p>
+                        <p className="text-[11px] font-mono-tabular text-[#7DD3FC]">
+                          Toplam: {formatDuration(sess.totalSec)} · {formatBytes(sess.totalBytes)}
+                        </p>
+                      </div>
+                    </div>
+                    {onMergeParts && (
+                      <button
+                        type="button"
+                        disabled={!sess.allReady || isMerging}
+                        onClick={() =>
+                          void handleMergeGroupClick(
+                            sess.groupId,
+                            sess.parts.map((p) => p.id)
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#38BDF8]/25 border border-[#38BDF8]/55 px-3 py-1.5 text-[11px] font-bold text-[#E0F2FE] hover:bg-[#38BDF8]/35 disabled:opacity-50"
+                      >
+                        {isMerging ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Layers className="h-3.5 w-3.5" />
+                        )}
+                        {isMerging ? 'Birleştiriliyor…' : 'Parçaları Birleştir (MP4)'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-mono-tabular">
+                    {sess.timeline.map((t) => (
+                      <button
+                        key={t.rec.id}
+                        type="button"
+                        onClick={() => isRecordingReady(t.rec) && setPlayingRecId(t.rec.id)}
+                        className="rounded-lg border border-white/10 bg-black/40 px-2 py-1 text-zinc-200 hover:border-[#38BDF8]/60"
+                      >
+                        <span className="font-bold text-[#7DD3FC]">{t.label}</span>: {t.range} ({formatDuration(t.rec.durationSec)})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Archive View Switch (List vs Per-Creator Folders) + Filters & Search */}
       {currentList.length > 0 && (
-        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+        <div className="space-y-2.5">
+          {activeView === 'archive' && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setArchiveMode('list')}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  archiveMode === 'list'
+                    ? 'border-[#38BDF8]/55 bg-[#38BDF8]/15 text-white'
+                    : 'border-white/10 bg-[#0C0C11] text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" />
+                Tüm Kayıtlar ({recordings.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setArchiveMode('creators')}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  archiveMode === 'creators'
+                    ? 'border-[#A855F7]/55 bg-[#A855F7]/15 text-white'
+                    : 'border-white/10 bg-[#0C0C11] text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+                Yayıncıya Göre ({creatorArchives.length})
+              </button>
+            </div>
+          )}
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
             <input
@@ -452,10 +708,53 @@ export function RecordingsArchiveView({
             <option value="longest">En Uzun Süre</option>
           </select>
         </div>
+        </div>
       )}
 
-      {/* List */}
-      {filtered.length === 0 ? (
+      {/* Per-Creator Archive Folders */}
+      {activeView === 'archive' && archiveMode === 'creators' && creatorArchives.length > 0 ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {creatorArchives.map((c) => (
+            <button
+              key={c.handle}
+              type="button"
+              onClick={() => {
+                setCreatorFilter(c.handle);
+                setArchiveMode('list');
+              }}
+              className="flex items-start gap-3 rounded-2xl border border-white/[0.08] bg-[#0C0C11] p-4 text-left transition-colors hover:border-[#A855F7]/50"
+            >
+              {c.avatarProxyUrl ? (
+                <img
+                  src={apiUrl(c.avatarProxyUrl)}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="h-11 w-11 rounded-full object-cover border border-white/15 shrink-0"
+                />
+              ) : (
+                <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-zinc-400 shrink-0">
+                  <Users className="h-5 w-5" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-display text-sm font-bold text-white truncate">{c.nickname}</p>
+                <p className="text-xs font-mono-tabular text-[#38BDF8] truncate">@{c.handle}</p>
+                <p className="text-[11px] font-mono-tabular text-zinc-300">
+                  {c.count} kayıt · {formatDuration(c.totalDurationSec)} · {formatBytes(c.totalBytes)}
+                </p>
+                <div className="flex flex-wrap gap-1 pt-0.5 text-[10px] font-mono-tabular text-zinc-400">
+                  {c.bestResolution && (
+                    <span className="rounded bg-white/[0.07] px-1.5 py-0.5">{c.bestResolution}</span>
+                  )}
+                  {c.bestAudio && (
+                    <span className="rounded bg-white/[0.07] px-1.5 py-0.5">{c.bestAudio}</span>
+                  )}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="mx-auto max-w-md rounded-2xl border border-white/[0.08] bg-[#0C0C11] p-10 text-center">
           {activeView === 'trash' ? (
             <Trash2 className="mx-auto h-8 w-8 text-zinc-500" />
@@ -512,7 +811,7 @@ export function RecordingsArchiveView({
                   >
                     {rec.thumbUrl ? (
                       <img
-                        src={rec.thumbUrl}
+                        src={apiUrl(rec.thumbUrl)}
                         alt={displayTitle}
                         className="h-full w-full object-cover group-hover:scale-105 transition-transform"
                       />
@@ -576,7 +875,7 @@ export function RecordingsArchiveView({
                         <div className="flex items-center gap-1.5 min-w-0">
                           {rec.avatarProxyUrl && (
                             <img
-                              src={rec.avatarProxyUrl}
+                              src={apiUrl(rec.avatarProxyUrl)}
                               alt=""
                               referrerPolicy="no-referrer"
                               className="h-5 w-5 rounded-full object-cover shrink-0 border border-white/15"
@@ -618,6 +917,16 @@ export function RecordingsArchiveView({
                         {stageMeta.spin && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
                         {stageMeta.label}
                       </span>
+                      {rec.isMerged && (
+                        <span className="rounded bg-[#38BDF8]/20 border border-[#38BDF8]/40 px-1.5 py-0.5 font-bold text-[#7DD3FC]">
+                          BİRLEŞİK ({rec.mergedFromIds.length || rec.chunkCount})
+                        </span>
+                      )}
+                      {!rec.isMerged && rec.partNumber > 1 && (
+                        <span className="rounded bg-[#A855F7]/20 border border-[#A855F7]/40 px-1.5 py-0.5 font-bold text-[#E9D5FF]">
+                          Part {rec.partNumber}
+                        </span>
+                      )}
                       {rec.resolution && (
                         <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-zinc-200">
                           {rec.resolution}
@@ -628,9 +937,15 @@ export function RecordingsArchiveView({
                           {rec.fps} FPS
                         </span>
                       )}
+                      {formatBitrateMbps(rec.videoBitrate) && (
+                        <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-zinc-300">
+                          {formatBitrateMbps(rec.videoBitrate)}
+                        </span>
+                      )}
                       {rec.audioSampleRate && (
                         <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-zinc-300">
                           {(rec.acodec || 'AAC').toUpperCase()} {Math.round(rec.audioSampleRate / 1000)}kHz
+                          {rec.audioBitrate ? ` · ${Math.round(rec.audioBitrate / 1000)} kbps` : ''}
                         </span>
                       )}
                       {alreadyDownloaded && (
@@ -738,6 +1053,22 @@ export function RecordingsArchiveView({
                         <Download className="h-3 w-3" />
                         İNDİR
                       </button>
+                      {canPlay && onContinuePart && (
+                        <button
+                          type="button"
+                          disabled={continuingId === rec.id}
+                          onClick={() => void handleContinueClick(rec.id)}
+                          title="Yayıncı hâlâ canlıysa bu kaydın devamı olarak yeni parça başlat"
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                        >
+                          {continuingId === rec.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <PlayCircle className="h-3 w-3" />
+                          )}
+                          Devam Kaydet
+                        </button>
+                      )}
                       {canPlay && (
                         <button
                           type="button"
@@ -782,7 +1113,7 @@ export function RecordingsArchiveView({
 
                       {rec.hasChatArchive && rec.chatUrl && (
                         <a
-                          href={rec.chatUrl}
+                          href={apiUrl(rec.chatUrl)}
                           download
                           className="inline-flex items-center gap-1 rounded-lg border border-white/12 px-2.5 py-1.5 text-[11px] text-zinc-300 hover:text-white"
                         >

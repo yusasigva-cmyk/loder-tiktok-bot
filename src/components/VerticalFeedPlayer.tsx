@@ -14,6 +14,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { TikTokVideoItem } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { audioManager } from '../utils/audioManager.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
 import { formatDuration } from '../utils/storage.ts';
@@ -91,7 +92,7 @@ function VideoSlide({
   const [thumbFallback, setThumbFallback] = useState(false);
 
   const streamEndpoint = video.streamUrl
-    ? `${video.streamUrl}?handle=${encodeURIComponent(video.authorHandle)}`
+    ? apiUrl(`${video.streamUrl}?handle=${encodeURIComponent(video.authorHandle)}`)
     : null;
   const useNativeVideo = Boolean(streamEndpoint && !streamFailed);
 
@@ -189,7 +190,7 @@ function VideoSlide({
   const durationLabel = formatDuration(video.durationSec);
   const activePoster =
     !thumbFallback && (video.thumbnailProxyUrl || video.thumbnailUrl)
-      ? video.thumbnailProxyUrl || video.thumbnailUrl || undefined
+      ? apiUrl(video.thumbnailProxyUrl || video.thumbnailUrl || '') || undefined
       : undefined;
 
   return (
@@ -451,7 +452,7 @@ function VideoSlide({
             >
               {video.authorAvatarProxyUrl ? (
                 <img
-                  src={video.authorAvatarProxyUrl}
+                  src={apiUrl(video.authorAvatarProxyUrl)}
                   alt={video.authorName}
                   referrerPolicy="no-referrer"
                   className="h-9 w-9 rounded-full object-cover border border-white/25"
@@ -495,7 +496,7 @@ function VideoSlide({
             >
               {video.authorAvatarProxyUrl ? (
                 <img
-                  src={video.authorAvatarProxyUrl}
+                  src={apiUrl(video.authorAvatarProxyUrl)}
                   alt={video.authorName}
                   referrerPolicy="no-referrer"
                   className="h-9 w-9 rounded-full object-cover border border-white/25"

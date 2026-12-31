@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { LiveRecordingRecord } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import {
   isRecordingDownloaded,
   isRecordingReady,
@@ -157,7 +158,7 @@ export function RecordingDownloadModal({
         headers.Range = `bytes=${resumeFrom}-`;
       }
 
-      const res = await fetch(recording.downloadUrl, {
+      const res = await fetch(apiUrl(recording.downloadUrl), {
         method: 'GET',
         headers,
         signal: ac.signal,

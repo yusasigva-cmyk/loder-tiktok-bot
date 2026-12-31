@@ -5,13 +5,19 @@ import {
   Radio,
   RefreshCw,
   Search,
+  ShieldAlert,
   Star,
+  Swords,
   UserCheck,
 } from 'lucide-react';
 import type { FavoriteCreator, TikTokLiveStatus } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
+import { ModerationPanel } from './ModerationPanel.tsx';
 
-type LiveFilter = 'all' | 'tr' | 'popular' | 'newest';
+type LiveFilter = 'all' | 'tr' | 'pk' | 'popular' | 'newest';
+
+const PK_TITLE_RE = /\b(pk|battle|düello|duello|vs|karşılaşma|karsilasma|maç|mac)\b/i;
 
 interface LiveViewProps {
   favoriteCreators: FavoriteCreator[];
@@ -40,6 +46,8 @@ export function LiveView({
   const [checkingOne, setCheckingOne] = useState(false);
   const [checkedResult, setCheckedResult] = useState<TikTokLiveStatus | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
+  const [showModerator, setShowModerator] = useState(false);
+  const [modToast, setModToast] = useState<string | null>(null);
 
   const favHandles = useMemo(
     () => favoriteCreators.map((c) => c.handle),
@@ -50,7 +58,7 @@ export function LiveView({
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/live/discover', {
+      const res = await fetch(apiUrl('/api/live/discover'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -88,7 +96,7 @@ export function LiveView({
     setCheckError(null);
     setCheckedResult(null);
     try {
-      const res = await fetch(`/api/live/status/${encodeURIComponent(clean)}`);
+      const res = await fetch(apiUrl(`/api/live/status/${encodeURIComponent(clean)}`));
       const data = (await res.json()) as { status?: TikTokLiveStatus; error?: string };
       if (!res.ok || !data.status) {
         throw new Error(data.error || 'Canlı yayın durumu kontrol edilemedi.');
@@ -101,11 +109,20 @@ export function LiveView({
     }
   };
 
+  const filterCounts = useMemo(() => {
+    const tr = liveNow.filter((s) => s.languageHint === 'tr').length;
+    const pk = liveNow.filter((s) => PK_TITLE_RE.test(s.title || '')).length;
+    const withViewers = liveNow.filter((s) => s.viewerCount !== null).length;
+    return { all: liveNow.length, tr, pk, popular: withViewers, newest: liveNow.length };
+  }, [liveNow]);
+
   const filteredLive = useMemo(() => {
     let list = [...liveNow];
     if (filter === 'tr') {
       const trOnly = list.filter((s) => s.languageHint === 'tr');
       if (trOnly.length > 0) list = trOnly;
+    } else if (filter === 'pk') {
+      list = list.filter((s) => PK_TITLE_RE.test(s.title || ''));
     } else if (filter === 'popular') {
       list.sort((a, b) => (b.viewerCount ?? -1) - (a.viewerCount ?? -1));
     } else if (filter === 'newest') {
@@ -134,16 +151,46 @@ export function LiveView({
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={isLoading}
-            onClick={() => void discover(filter === 'tr' ? 'tr' : 'all')}
-            className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/[0.12] bg-[#0C0C11] px-4 py-2 text-xs font-semibold text-white hover:border-[#EF4444]/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            Durumları Yenile
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowModerator((v) => !v)}
+              className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                showModerator
+                  ? 'border-[#A855F7]/60 bg-[#A855F7]/20 text-white'
+                  : 'border-white/[0.12] bg-[#0C0C11] text-zinc-200 hover:border-[#A855F7]/50'
+              }`}
+            >
+              <ShieldAlert className="h-3.5 w-3.5 text-[#A855F7]" />
+              AI Moderatör
+            </button>
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => void discover(filter === 'tr' ? 'tr' : 'all')}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/[0.12] bg-[#0C0C11] px-4 py-2 text-xs font-semibold text-white hover:border-[#EF4444]/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              Durumları Yenile
+            </button>
+          </div>
         </div>
+
+        {showModerator && (
+          <div className="mt-5">
+            <ModerationPanel
+              compact
+              onClose={() => setShowModerator(false)}
+              onToast={(msg) => {
+                setModToast(msg);
+                window.setTimeout(() => setModToast(null), 2600);
+              }}
+            />
+            {modToast && (
+              <p className="mt-2 text-xs text-emerald-300 text-right">{modToast}</p>
+            )}
+          </div>
+        )}
 
         {/* Instant @handle LIVE check */}
         <section className="mt-5 rounded-2xl border border-white/[0.08] bg-[#0C0C11] p-4 sm:p-5">
@@ -186,7 +233,7 @@ export function LiveView({
               <div className="flex items-center gap-3 min-w-0">
                 {checkedResult.avatarProxyUrl ? (
                   <img
-                    src={checkedResult.avatarProxyUrl}
+                    src={apiUrl(checkedResult.avatarProxyUrl)}
                     alt={checkedResult.nickname}
                     referrerPolicy="no-referrer"
                     className={`h-11 w-11 rounded-full object-cover ${
@@ -204,10 +251,18 @@ export function LiveView({
                       @{checkedResult.handle}
                     </span>
                     {checkedResult.isLive ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-1.5 py-[1px] text-[10px] font-bold text-white uppercase">
-                        <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
-                        LIVE
-                      </span>
+                      <>
+                        <span className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-1.5 py-[1px] text-[10px] font-bold text-white uppercase">
+                          <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                          LIVE
+                        </span>
+                        {checkedResult.viewerCount !== null && (
+                          <span className="inline-flex items-center gap-1 rounded bg-black/60 border border-white/10 px-1.5 py-[1px] text-[10px] font-mono-tabular font-semibold text-white">
+                            <Eye className="h-3 w-3 text-[#FCA5A5]" />
+                            {formatCompactNumber(checkedResult.viewerCount)}
+                          </span>
+                        )}
+                      </>
                     ) : (
                       <span className="rounded bg-white/[0.08] px-1.5 py-[1px] text-[10px] font-medium text-zinc-400">
                         Çevrimdışı
@@ -260,23 +315,30 @@ export function LiveView({
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
             {(
               [
-                { id: 'all', label: 'Tümü' },
-                { id: 'tr', label: 'Türkçe' },
-                { id: 'popular', label: 'Popüler' },
-                { id: 'newest', label: 'Yeni Başlayanlar' },
-              ] as Array<{ id: LiveFilter; label: string }>
+                { id: 'all', label: 'Tümü', count: filterCounts.all },
+                { id: 'tr', label: 'Türkçe', count: filterCounts.tr },
+                { id: 'pk', label: 'PK', count: filterCounts.pk },
+                { id: 'popular', label: 'Popüler', count: filterCounts.popular },
+                { id: 'newest', label: 'Yeni Başlayanlar', count: filterCounts.newest },
+              ] as Array<{ id: LiveFilter; label: string; count: number }>
             ).map((f) => (
               <button
                 key={f.id}
                 type="button"
                 onClick={() => setFilter(f.id)}
-                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                   filter === f.id
-                    ? 'bg-[#EF4444]/25 text-white border border-[#EF4444]/60'
+                    ? f.id === 'pk'
+                      ? 'bg-[#EC4899]/25 text-white border border-[#EC4899]/60'
+                      : 'bg-[#EF4444]/25 text-white border border-[#EF4444]/60'
                     : 'text-zinc-400 border border-white/[0.08] hover:text-white hover:bg-white/[0.05]'
                 }`}
               >
-                {f.label}
+                {f.id === 'pk' && <Swords className="h-3.5 w-3.5 text-[#F472B6]" />}
+                <span>{f.label}</span>
+                <span className="rounded bg-white/[0.09] px-1.5 py-[1px] text-[10px] font-mono-tabular text-zinc-200">
+                  {f.count}
+                </span>
               </button>
             ))}
           </div>
@@ -284,6 +346,7 @@ export function LiveView({
           {checkedCount > 0 && (
             <span className="text-[11px] font-mono-tabular text-zinc-500">
               {checkedCount} hesap canlı kontrol edildi · {filteredLive.length} aktif yayın
+              {filterCounts.pk > 0 ? ` · ${filterCounts.pk} PK başlıklı` : ''}
             </span>
           )}
         </div>
@@ -329,7 +392,7 @@ export function LiveView({
                     >
                       {live.coverProxyUrl || live.avatarProxyUrl ? (
                         <img
-                          src={live.coverProxyUrl || live.avatarProxyUrl || undefined}
+                          src={apiUrl(live.coverProxyUrl || live.avatarProxyUrl || '') || undefined}
                           alt={live.title || live.handle}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -367,7 +430,7 @@ export function LiveView({
                         <div className="flex items-center gap-2.5">
                           {live.avatarProxyUrl && (
                             <img
-                              src={live.avatarProxyUrl}
+                              src={apiUrl(live.avatarProxyUrl)}
                               alt={live.nickname}
                               referrerPolicy="no-referrer"
                               className="h-9 w-9 rounded-full object-cover ring-2 ring-[#EF4444]"
@@ -426,7 +489,7 @@ export function LiveView({
                 >
                   {acct.avatarProxyUrl ? (
                     <img
-                      src={acct.avatarProxyUrl}
+                      src={apiUrl(acct.avatarProxyUrl)}
                       alt={acct.nickname}
                       referrerPolicy="no-referrer"
                       className="h-9 w-9 rounded-full object-cover border border-white/10 shrink-0"
