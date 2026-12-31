@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { TikTokAuthStatus } from '../types.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
+import { apiUrl, getApiOrigin, isAllowedOAuthOrigin } from '../utils/api.ts';
 
 interface TikTokAccountCardProps {
   authStatus: TikTokAuthStatus | null;
@@ -43,8 +44,8 @@ export function TikTokAccountCard({
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      // Strictly validate origin and popup source
-      if (event.origin !== window.location.origin) return;
+      // Strictly validate origin (same-origin or configured backend origin) and popup source
+      if (!isAllowedOAuthOrigin(event.origin)) return;
       if (popupRef.current && event.source !== popupRef.current) return;
       const data = event.data as { type?: string; error?: string } | null;
       if (!data || typeof data.type !== 'string') return;
@@ -75,7 +76,7 @@ export function TikTokAccountCard({
     setActionError(null);
     setBusyAction('login');
     try {
-      const res = await fetch('/api/auth/url', {
+      const res = await fetch(apiUrl('/api/auth/url'), {
         method: 'GET',
         credentials: 'include',
       });
@@ -121,7 +122,7 @@ export function TikTokAccountCard({
     setActionError(null);
     setBusyAction('refresh');
     try {
-      const res = await fetch('/api/auth/refresh', {
+      const res = await fetch(apiUrl('/api/auth/refresh'), {
         method: 'POST',
         credentials: 'include',
       });
@@ -143,7 +144,7 @@ export function TikTokAccountCard({
     setActionError(null);
     setBusyAction('logout');
     try {
-      const res = await fetch('/api/auth/logout', {
+      const res = await fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
         credentials: 'include',
       });
@@ -161,8 +162,11 @@ export function TikTokAccountCard({
     }
   };
 
+  const rawRedirectUri = authStatus?.redirectUri || '';
   const callbackUrl =
-    authStatus?.redirectUri || `${window.location.origin}/auth/callback`;
+    rawRedirectUri && !/ais-(?:dev|pre)-[^/]+\.run\.app/i.test(rawRedirectUri)
+      ? rawRedirectUri
+      : `${getApiOrigin()}/auth/callback`;
 
   const handleCopyCallback = async () => {
     try {
@@ -193,7 +197,7 @@ export function TikTokAccountCard({
         <div className="flex items-start gap-3.5 min-w-0">
           {authenticated && user?.avatarProxyUrl ? (
             <img
-              src={user.avatarProxyUrl}
+              src={apiUrl(user.avatarProxyUrl)}
               alt={user.displayName}
               referrerPolicy="no-referrer"
               className="h-14 w-14 rounded-2xl object-cover border border-[#38BDF8]/40 shrink-0"

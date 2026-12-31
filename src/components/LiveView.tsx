@@ -9,6 +9,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import type { FavoriteCreator, TikTokLiveStatus } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { formatCompactNumber, formatTurkishDate, isSafeExternalUrl } from '../utils/format.ts';
 
 type LiveFilter = 'all' | 'tr' | 'popular' | 'newest';
@@ -50,7 +51,7 @@ export function LiveView({
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/live/discover', {
+      const res = await fetch(apiUrl('/api/live/discover'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -88,7 +89,7 @@ export function LiveView({
     setCheckError(null);
     setCheckedResult(null);
     try {
-      const res = await fetch(`/api/live/status/${encodeURIComponent(clean)}`);
+      const res = await fetch(apiUrl(`/api/live/status/${encodeURIComponent(clean)}`));
       const data = (await res.json()) as { status?: TikTokLiveStatus; error?: string };
       if (!res.ok || !data.status) {
         throw new Error(data.error || 'Canlı yayın durumu kontrol edilemedi.');
@@ -186,7 +187,7 @@ export function LiveView({
               <div className="flex items-center gap-3 min-w-0">
                 {checkedResult.avatarProxyUrl ? (
                   <img
-                    src={checkedResult.avatarProxyUrl}
+                    src={apiUrl(checkedResult.avatarProxyUrl)}
                     alt={checkedResult.nickname}
                     referrerPolicy="no-referrer"
                     className={`h-11 w-11 rounded-full object-cover ${
@@ -329,7 +330,7 @@ export function LiveView({
                     >
                       {live.coverProxyUrl || live.avatarProxyUrl ? (
                         <img
-                          src={live.coverProxyUrl || live.avatarProxyUrl || undefined}
+                          src={apiUrl(live.coverProxyUrl || live.avatarProxyUrl || '') || undefined}
                           alt={live.title || live.handle}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -367,7 +368,7 @@ export function LiveView({
                         <div className="flex items-center gap-2.5">
                           {live.avatarProxyUrl && (
                             <img
-                              src={live.avatarProxyUrl}
+                              src={apiUrl(live.avatarProxyUrl)}
                               alt={live.nickname}
                               referrerPolicy="no-referrer"
                               className="h-9 w-9 rounded-full object-cover ring-2 ring-[#EF4444]"
@@ -426,7 +427,7 @@ export function LiveView({
                 >
                   {acct.avatarProxyUrl ? (
                     <img
-                      src={acct.avatarProxyUrl}
+                      src={apiUrl(acct.avatarProxyUrl)}
                       alt={acct.nickname}
                       referrerPolicy="no-referrer"
                       className="h-9 w-9 rounded-full object-cover border border-white/10 shrink-0"

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { LiveRecordingRecord } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { formatBytes, formatDuration } from '../utils/storage.ts';
 
 interface RecordingPlayerModalProps {
@@ -174,8 +175,8 @@ export function RecordingPlayerModal({
           <video
             key={`${recording.id}-${recording.lastVerifiedAt || 'v1'}`}
             ref={videoRef}
-            src={recording.fileUrl}
-            poster={recording.thumbUrl || undefined}
+            src={apiUrl(recording.fileUrl)}
+            poster={recording.thumbUrl ? apiUrl(recording.thumbUrl) : undefined}
             playsInline
             autoPlay
             muted={isMuted}

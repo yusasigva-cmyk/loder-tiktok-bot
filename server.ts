@@ -6,25 +6,37 @@ import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import { loadCuratedFeed, runSmartDiscovery } from './server/discovery.ts';
-import { handleLiveChatSse } from './server/liveChat.ts';
+import {
+  getLiveChatConnectorStatus,
+  handleLiveChatSse,
+  startDefaultLiveChatMonitor,
+} from './server/liveChat.ts';
+import { listSpamViolations } from './server/spamDetector.ts';
 import { privacyPageHandler, termsPageHandler } from './server/legalPages.ts';
 import {
+  getAllowedOrigins,
+  getAppUrl,
   getAuthStatusHandler,
   getAuthUrlHandler,
+  getExpectedOrigin,
+  isAllowedRequestOrigin,
   logoutAuthHandler,
   oauthCallbackHandler,
   refreshAuthHandler,
 } from './server/tiktokOAuth.ts';
 import {
   clearRecordingNotifications,
+  continueRecording,
   deleteRecording,
   ensureRecordingThumbnail,
+  getRecorderHealthInfo,
   getRecordingById,
   getRecordingFilePath,
   initializeRecordingsEngine,
   isValidRecordingId,
   listFavoriteCreatorsWithStats,
   listRecordings,
+  mergeRecordings,
   moveRecordingToTrash,
   pauseRecording,
   reconcileDiskNow,
@@ -75,17 +87,66 @@ const BROWSER_UA =
 
 const app = express();
 app.disable('x-powered-by');
-// CRITICAL: AI Studio Nginx terminates TLS and forwards X-Forwarded-Proto: https
+// CRITICAL: Reverse proxies (Railway / AI Studio Nginx) terminate TLS and forward X-Forwarded-Proto: https
 app.set('trust proxy', 1);
+
+// Strict allowlist CORS middleware for split Vercel frontend <-> Railway backend (never wildcard "*")
+app.use((req: Request, res: Response, next) => {
+  const originHeader = req.headers.origin;
+  res.setHeader('Vary', 'Origin');
+
+  if (originHeader && isAllowedRequestOrigin(originHeader)) {
+    const allowedOrigin = getAllowedOrigins().has(originHeader) ? originHeader : null;
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Range, X-Requested-With'
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-File-SHA256, X-Recording-State, X-MP4-FastStart'
+      );
+    }
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (originHeader && !isAllowedRequestOrigin(originHeader)) {
+      res.status(403).json({ error: 'Bu origin adresine CORS izni verilmiyor.' });
+      return;
+    }
+    res.status(204).end();
+    return;
+  }
+
+  next();
+});
+
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 
 // Health check
 app.get('/api/health', (_req: Request, res: Response) => {
+  const recorder = getRecorderHealthInfo();
   res.json({
     ok: true,
+    runtime: 'node-express',
     hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
     hasTikTokOAuth: Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET),
+    ffmpegAvailable: recorder.ffmpegAvailable,
+    ffprobeAvailable: recorder.ffprobeAvailable,
+    dataRootWritable: recorder.dataRootWritable,
+    features: {
+      oauth: Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET),
+      search: true,
+      liveProxy: true,
+      liveChatSse: true,
+      ffmpegRecording: recorder.ffmpegAvailable,
+      autoScheduler: recorder.dataRootWritable,
+      sqlite: recorder.dataRootWritable,
+    },
   });
 });
 
@@ -104,22 +165,28 @@ app.get('/privacy', privacyPageHandler);
 app.get('/privacy/', privacyPageHandler);
 
 // ==================== TIKTOK DEVELOPER SITE VERIFICATION TXT ====================
-app.get('/tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt', (_req: Request, res: Response) => {
-  const filename = 'tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt';
-  const candidates = [
-    path.join(process.cwd(), 'public', filename),
-    path.join(process.cwd(), 'dist', filename),
-  ];
-  const filePath = candidates.find((p) => fs.existsSync(p));
-  if (!filePath) {
-    res.status(404).type('text/plain; charset=utf-8').send('Verification file not found');
-    return;
-  }
-  const content = fs.readFileSync(filePath);
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.status(200).send(content);
-});
+const TIKTOK_VERIFICATION_FILES = [
+  'tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt',
+  'tiktokCmv2LSnGsavRw52H85kpX2LKcvyEE78V.txt',
+] as const;
+
+for (const filename of TIKTOK_VERIFICATION_FILES) {
+  app.get(`/${filename}`, (_req: Request, res: Response) => {
+    const candidates = [
+      path.join(process.cwd(), 'public', filename),
+      path.join(process.cwd(), 'dist', filename),
+    ];
+    const filePath = candidates.find((p) => fs.existsSync(p));
+    if (!filePath) {
+      res.status(404).type('text/plain; charset=utf-8').send('Verification file not found');
+      return;
+    }
+    const content = fs.readFileSync(filePath);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).send(content);
+  });
+}
 
 // Helper: ensure media session is cached or freshly fetched
 async function ensureMediaSession(videoId: string, authorHandleHint?: string) {
@@ -608,12 +675,83 @@ app.get('/api/live/stream-info/:handle', async (req: Request, res: Response) => 
 });
 
 // Independent real-time SSE live chat endpoint (never coupled to video playback)
+app.get('/api/live/chat/status/:handle', (req: Request, res: Response) => {
+  const handle = sanitizeHandle(String(req.params.handle || ''));
+  if (!handle) {
+    res.status(400).json({ error: 'Geçersiz TikTok kullanıcı adı.' });
+    return;
+  }
+  res.json(getLiveChatConnectorStatus(handle));
+});
+
+app.get('/api/live/spam-events', (req: Request, res: Response) => {
+  const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
+  const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
+  const limitNum = typeof req.query.limit === 'string' ? Number(req.query.limit) : 50;
+  const violations = listSpamViolations(
+    cleanHandle || undefined,
+    Number.isFinite(limitNum) ? limitNum : 50
+  );
+  res.json({ violations });
+});
+
 app.get('/api/live/chat/:handle', (req: Request, res: Response) => {
   void handleLiveChatSse(req, res);
 });
 
+function getPublicProxyBase(req: Request): string {
+  const origin = req.headers.origin;
+  const hasFrontendOverride = Boolean((process.env.FRONTEND_URL || '').trim());
+  const isCrossOrigin =
+    Boolean(origin && origin !== getExpectedOrigin()) || hasFrontendOverride;
+  return isCrossOrigin ? getAppUrl() : '';
+}
+
+async function fetchAllowedLiveUpstream(
+  initialUrl: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal
+): Promise<{ response: globalThis.Response; finalUrl: string } | { errorStatus: number; errorMessage: string }> {
+  let currentUrl = initialUrl;
+  const maxRedirects = 3;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isAllowedLiveStreamUrl(currentUrl)) {
+      return { errorStatus: 400, errorMessage: 'Geçersiz veya izin verilmeyen yayın akış adresi.' };
+    }
+
+    const resp = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers,
+      ...(signal ? { signal } : {}),
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get('location');
+      if (!location || hop === maxRedirects) {
+        return { errorStatus: 502, errorMessage: 'Yayın akış yönlendirmesi tamamlanamadı.' };
+      }
+      try {
+        currentUrl = new URL(location, currentUrl).toString();
+      } catch {
+        return { errorStatus: 400, errorMessage: 'Geçersiz yönlendirme adresi.' };
+      }
+      continue;
+    }
+
+    return { response: resp, finalUrl: currentUrl };
+  }
+
+  return { errorStatus: 502, errorMessage: 'Yayın akış yönlendirmesi sınırı aşıldı.' };
+}
+
 // Helper: rewrite HLS playlist URIs through our strictly allowlisted segment proxy
-function rewriteHlsPlaylist(playlist: string, basePlaylistUrl: string): string {
+function rewriteHlsPlaylist(
+  playlist: string,
+  basePlaylistUrl: string,
+  proxyBase = ''
+): string {
   const rewriteUri = (raw: string): string => {
     const trimmed = raw.trim();
     if (!trimmed) return raw;
@@ -621,9 +759,9 @@ function rewriteHlsPlaylist(playlist: string, basePlaylistUrl: string): string {
       const abs = new URL(trimmed, basePlaylistUrl).toString();
       if (!isAllowedLiveStreamUrl(abs)) return '';
       if (/\.m3u8(\?|$)/i.test(abs)) {
-        return `/api/live/segment?u=${encodeURIComponent(abs)}&playlist=1`;
+        return `${proxyBase}/api/live/segment?u=${encodeURIComponent(abs)}&playlist=1`;
       }
-      return `/api/live/segment?u=${encodeURIComponent(abs)}`;
+      return `${proxyBase}/api/live/segment?u=${encodeURIComponent(abs)}`;
     } catch {
       return '';
     }
@@ -668,16 +806,18 @@ app.get('/api/live/hls/:handle', async (req: Request, res: Response) => {
       return;
     }
 
-    const upstream = await fetch(stream.upstreamUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Referer: 'https://www.tiktok.com/',
-        ...(stream.cookieHeader ? { Cookie: stream.cookieHeader } : {}),
-      },
+    const fetched = await fetchAllowedLiveUpstream(stream.upstreamUrl, {
+      'User-Agent': BROWSER_UA,
+      Referer: 'https://www.tiktok.com/',
+      ...(stream.cookieHeader ? { Cookie: stream.cookieHeader } : {}),
     });
 
+    if ('errorStatus' in fetched) {
+      res.status(fetched.errorStatus).json({ error: fetched.errorMessage });
+      return;
+    }
+
+    const { response: upstream, finalUrl } = fetched;
     if (!upstream.ok) {
       res.status(upstream.status === 403 ? 403 : 502).json({
         error: upstream.status === 403 ? 'Yayın akışı erişime kapalı.' : 'HLS akış sunucusuna erişilemedi.',
@@ -691,7 +831,7 @@ app.get('/api/live/hls/:handle', async (req: Request, res: Response) => {
       return;
     }
 
-    const rewritten = rewriteHlsPlaylist(text, stream.upstreamUrl);
+    const rewritten = rewriteHlsPlaylist(text, finalUrl, getPublicProxyBase(req));
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(rewritten);
@@ -710,16 +850,22 @@ app.get('/api/live/segment', async (req: Request, res: Response) => {
   }
 
   try {
-    const upstream = await fetch(rawUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Referer: 'https://www.tiktok.com/',
-      },
-    });
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': BROWSER_UA,
+      Referer: 'https://www.tiktok.com/',
+    };
+    if (typeof req.headers.range === 'string') {
+      reqHeaders.Range = req.headers.range;
+    }
 
-    if (!upstream.ok) {
+    const fetched = await fetchAllowedLiveUpstream(rawUrl, reqHeaders);
+    if ('errorStatus' in fetched) {
+      res.status(fetched.errorStatus).send(fetched.errorMessage);
+      return;
+    }
+
+    const { response: upstream, finalUrl } = fetched;
+    if (!upstream.ok && upstream.status !== 206) {
       res.status(upstream.status === 403 ? 403 : 502).send('Segment unavailable');
       return;
     }
@@ -732,15 +878,18 @@ app.get('/api/live/segment', async (req: Request, res: Response) => {
       }
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
-      res.send(rewriteHlsPlaylist(text, rawUrl));
+      res.send(rewriteHlsPlaylist(text, finalUrl, getPublicProxyBase(req)));
       return;
     }
 
+    res.status(upstream.status === 206 ? 206 : 200);
     const contentType = upstream.headers.get('content-type') || 'video/MP2T';
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'private, max-age=10');
     const contentLength = upstream.headers.get('content-length');
     if (contentLength) res.setHeader('Content-Length', contentLength);
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
 
     if (!upstream.body) {
       res.end();
@@ -783,17 +932,22 @@ app.get('/api/live/flv/:handle', async (req: Request, res: Response) => {
       controller.abort();
     });
 
-    const upstream = await fetch(stream.upstreamUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: controller.signal,
-      headers: {
+    const fetched = await fetchAllowedLiveUpstream(
+      stream.upstreamUrl,
+      {
         'User-Agent': BROWSER_UA,
         Referer: 'https://www.tiktok.com/',
         ...(stream.cookieHeader ? { Cookie: stream.cookieHeader } : {}),
       },
-    });
+      controller.signal
+    );
 
+    if ('errorStatus' in fetched) {
+      res.status(fetched.errorStatus).json({ error: fetched.errorMessage });
+      return;
+    }
+
+    const { response: upstream } = fetched;
     if (!upstream.ok) {
       res.status(upstream.status === 403 ? 403 : 502).json({
         error: upstream.status === 403 ? 'Yayın akışı erişime kapalı.' : 'FLV akış sunucusuna erişilemedi.',
@@ -864,7 +1018,8 @@ app.post('/api/live/discover', async (req: Request, res: Response) => {
       .filter(Boolean)
       .slice(0, 12);
 
-    const payload = await discoverLiveStreams(language, favoriteHandles);
+    const force = Boolean(req.body?.force);
+    const payload = await discoverLiveStreams(language, favoriteHandles, force);
     res.json(payload);
   } catch (err) {
     console.error('Live discover error:', err);
@@ -1046,6 +1201,62 @@ app.post('/api/recordings/:id/stop', async (req: Request, res: Response) => {
   res.json({ recording: rec });
 });
 
+app.post('/api/recordings/:id/continue', async (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  if (!isValidRecordingId(id)) {
+    res.status(400).json({ error: 'Geçersiz kayıt kimliği.' });
+    return;
+  }
+  try {
+    const quality = typeof req.body?.quality === 'string' ? req.body.quality : undefined;
+    const recordChat = typeof req.body?.recordChat === 'boolean' ? req.body.recordChat : undefined;
+    const exemptFromAutoDelete =
+      typeof req.body?.exemptFromAutoDelete === 'boolean'
+        ? req.body.exemptFromAutoDelete
+        : undefined;
+    const result = await continueRecording(id, {
+      quality: quality as import('./src/types.ts').RecordingQualityPref | undefined,
+      recordChat,
+      exemptFromAutoDelete,
+    });
+    if (!result.ok) {
+      res.status(result.code).json({ error: result.error });
+      return;
+    }
+    res.json({ recording: result.recording });
+  } catch (err) {
+    console.error('Continue recording error:', err);
+    res.status(500).json({ error: 'Yeni kayıt parçası başlatılırken hata oluştu.' });
+  }
+});
+
+app.post('/api/recordings/merge', async (req: Request, res: Response) => {
+  try {
+    const groupId = typeof req.body?.groupId === 'string' ? req.body.groupId : undefined;
+    const recordingIds = Array.isArray(req.body?.recordingIds)
+      ? req.body.recordingIds.filter((x: unknown): x is string => typeof x === 'string')
+      : undefined;
+    const customTitle =
+      typeof req.body?.customTitle === 'string' ? req.body.customTitle : undefined;
+    const deleteSources = Boolean(req.body?.deleteSources);
+
+    const result = await mergeRecordings({
+      groupId,
+      recordingIds,
+      customTitle,
+      deleteSources,
+    });
+    if (!result.ok) {
+      res.status(result.code).json({ error: result.error });
+      return;
+    }
+    res.json({ recording: result.recording, method: result.method });
+  } catch (err) {
+    console.error('Merge recordings error:', err);
+    res.status(500).json({ error: 'Kayıt parçaları birleştirilirken hata oluştu.' });
+  }
+});
+
 app.post('/api/recordings/:id/trash', (req: Request, res: Response) => {
   const id = String(req.params.id || '');
   if (!isValidRecordingId(id)) {
@@ -1157,7 +1368,6 @@ function serveRecordedMp4(req: Request, res: Response, asDownload: boolean) {
   }
   if (asDownload) {
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, X-File-SHA256, X-Recording-State');
   }
 
   const sendStream = (opts?: { start: number; end: number }) => {
@@ -1255,6 +1465,7 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   initializeRecordingsEngine();
+  startDefaultLiveChatMonitor();
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

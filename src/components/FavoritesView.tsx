@@ -19,6 +19,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import { apiUrl } from '../utils/api.ts';
 import type {
   FavoriteCreator,
   LiveRecordingRecord,
@@ -60,6 +61,13 @@ interface FavoritesViewProps {
   onRestoreRecordingFromTrash: (id: string) => void;
   onDeleteRecordingPermanently: (id: string) => void;
   onRepairRecording?: (id: string) => Promise<void> | void;
+  onContinueRecording?: (id: string) => Promise<void> | void;
+  onMergeRecordings?: (opts: {
+    groupId?: string;
+    recordingIds?: string[];
+    customTitle?: string;
+    deleteSources?: boolean;
+  }) => Promise<void> | void;
   onSyncRecordings?: () => void;
   onToast: (msg: string) => void;
   onEnterLive: (live: TikTokLiveStatus, nickname?: string) => void;
@@ -97,6 +105,8 @@ export function FavoritesView({
   onRestoreRecordingFromTrash,
   onDeleteRecordingPermanently,
   onRepairRecording,
+  onContinueRecording,
+  onMergeRecordings,
   onSyncRecordings,
   onToast,
   onEnterLive,
@@ -442,7 +452,7 @@ export function FavoritesView({
                           <div className="relative shrink-0">
                             {creator.avatarProxyUrl ? (
                               <img
-                                src={creator.avatarProxyUrl}
+                                src={apiUrl(creator.avatarProxyUrl)}
                                 alt={creator.nickname}
                                 referrerPolicy="no-referrer"
                                 className={`h-13 w-13 rounded-full object-cover ${
@@ -667,6 +677,8 @@ export function FavoritesView({
               onRestoreFromTrash={onRestoreRecordingFromTrash}
               onDelete={onDeleteRecordingPermanently}
               onRepair={onRepairRecording}
+              onContinuePart={onContinueRecording}
+              onMergeParts={onMergeRecordings}
               onSync={onSyncRecordings}
               onToast={onToast}
             />
@@ -694,6 +706,8 @@ export function FavoritesView({
               onRestoreFromTrash={onRestoreRecordingFromTrash}
               onDelete={onDeleteRecordingPermanently}
               onRepair={onRepairRecording}
+              onContinuePart={onContinueRecording}
+              onMergeParts={onMergeRecordings}
               onSync={onSyncRecordings}
               onToast={onToast}
             />
@@ -747,7 +761,7 @@ export function FavoritesView({
                     >
                       {video.thumbnailProxyUrl || video.thumbnailUrl ? (
                         <img
-                          src={video.thumbnailProxyUrl || video.thumbnailUrl || undefined}
+                          src={apiUrl(video.thumbnailProxyUrl || video.thumbnailUrl || '') || undefined}
                           alt={video.title}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
