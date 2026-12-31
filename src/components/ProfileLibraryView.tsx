@@ -16,6 +16,7 @@ import {
   Wifi,
   XCircle,
 } from 'lucide-react';
+import { apiUrl } from '../utils/api.ts';
 import type {
   DownloadHistoryEntry,
   LiveNotificationEntry,
@@ -69,6 +70,13 @@ interface ProfileLibraryViewProps {
   onRestoreRecordingFromTrash: (id: string) => void;
   onDeleteRecording: (id: string) => void;
   onRepairRecording?: (id: string) => Promise<void> | void;
+  onContinueRecording?: (id: string) => Promise<void> | void;
+  onMergeRecordings?: (opts: {
+    groupId?: string;
+    recordingIds?: string[];
+    customTitle?: string;
+    deleteSources?: boolean;
+  }) => Promise<void> | void;
   onSyncRecordings?: () => void;
   authStatus: TikTokAuthStatus | null;
   authLoading: boolean;
@@ -113,6 +121,8 @@ export function ProfileLibraryView({
   onRestoreRecordingFromTrash,
   onDeleteRecording,
   onRepairRecording,
+  onContinueRecording,
+  onMergeRecordings,
   onSyncRecordings,
   authStatus,
   authLoading,
@@ -242,7 +252,7 @@ export function ProfileLibraryView({
                     >
                       {video.thumbnailProxyUrl || video.thumbnailUrl ? (
                         <img
-                          src={video.thumbnailProxyUrl || video.thumbnailUrl || undefined}
+                          src={apiUrl(video.thumbnailProxyUrl || video.thumbnailUrl || '') || undefined}
                           alt={video.title}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -301,6 +311,8 @@ export function ProfileLibraryView({
               onRestoreFromTrash={onRestoreRecordingFromTrash}
               onDelete={onDeleteRecording}
               onRepair={onRepairRecording}
+              onContinuePart={onContinueRecording}
+              onMergeParts={onMergeRecordings}
               onSync={onSyncRecordings}
               onToast={onToast}
             />
@@ -343,7 +355,7 @@ export function ProfileLibraryView({
                     >
                       {entry.video.thumbnailProxyUrl || entry.video.thumbnailUrl ? (
                         <img
-                          src={entry.video.thumbnailProxyUrl || entry.video.thumbnailUrl || undefined}
+                          src={apiUrl(entry.video.thumbnailProxyUrl || entry.video.thumbnailUrl || '') || undefined}
                           alt={entry.video.title}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -396,7 +408,7 @@ export function ProfileLibraryView({
                       <div className="flex items-center gap-3 min-w-0">
                         {d.thumbnailProxyUrl ? (
                           <img
-                            src={d.thumbnailProxyUrl}
+                            src={apiUrl(d.thumbnailProxyUrl)}
                             alt=""
                             referrerPolicy="no-referrer"
                             className="h-14 w-9 rounded-md object-cover shrink-0 bg-black"
@@ -792,7 +804,7 @@ export function ProfileLibraryView({
                   <div>
                     <p className="text-sm font-medium text-white">Maksimum Tek Kayıt Süresi</p>
                     <p className="text-xs text-zinc-400">
-                      Süre dolduğunda kayıt güvenle kapatılır ve MP4 olarak arşivlenir.
+                      Sınırsız seçildiğinde yayın bitene veya depolama dolana kadar güvenli parçalar halinde devam eder.
                     </p>
                   </div>
                   <select
@@ -802,13 +814,35 @@ export function ProfileLibraryView({
                     }
                     className="rounded-lg border border-white/[0.12] bg-[#14141E] px-3 py-2 text-xs text-white focus:border-[#EF4444] focus:outline-none"
                   >
-                    <option value={15}>15 Dakika</option>
+                    <option value={0}>Sınırsız (Önerilen)</option>
                     <option value={30}>30 Dakika</option>
                     <option value={60}>1 Saat</option>
                     <option value={120}>2 Saat</option>
                     <option value={180}>3 Saat</option>
-                    <option value={240}>4 Saat</option>
                     <option value={360}>6 Saat</option>
+                    <option value={720}>12 Saat</option>
+                    <option value={1440}>24 Saat</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 border-t border-white/[0.06] pt-4">
+                  <div>
+                    <p className="text-sm font-medium text-white">Güvenli Parça Döndürme Aralığı</p>
+                    <p className="text-xs text-zinc-400">
+                      Uzun yayınlarda çökme veya kesintiye karşı kaydı bağımsız parçalara böler.
+                    </p>
+                  </div>
+                  <select
+                    value={recordingSettings.segmentChunkMinutes || 30}
+                    onChange={(e) =>
+                      onUpdateRecordingSettings({ segmentChunkMinutes: Number(e.target.value) })
+                    }
+                    className="rounded-lg border border-white/[0.12] bg-[#14141E] px-3 py-2 text-xs text-white focus:border-[#EF4444] focus:outline-none"
+                  >
+                    <option value={10}>10 Dakika</option>
+                    <option value={15}>15 Dakika</option>
+                    <option value={30}>30 Dakika (Önerilen)</option>
+                    <option value={60}>60 Dakika</option>
                   </select>
                 </div>
 

@@ -74,20 +74,30 @@ app.get('/privacy', privacyPageHandler);
 app.get('/privacy/', privacyPageHandler);
 
 // ==================== TIKTOK SITE VERIFICATION TXT ====================
-app.get('/tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt', (_req: Request, res: Response) => {
-  const filename = 'tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt';
-  const candidates = [
-    path.join(process.cwd(), 'public', filename),
-    path.join(process.cwd(), 'dist', filename),
-  ];
-  const filePath = candidates.find((p) => fs.existsSync(p));
-  const content = filePath
-    ? fs.readFileSync(filePath)
-    : Buffer.from('tiktok-developers-site-verification=ia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T', 'utf8');
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.status(200).send(content);
-});
+const TIKTOK_VERIFICATION_FILES: ReadonlyArray<{ filename: string; fallback: string }> = [
+  {
+    filename: 'tiktokia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T.txt',
+    fallback: 'tiktok-developers-site-verification=ia4hGgE9Uq0TlGWdsr8R4mTZvF45WU4T',
+  },
+  {
+    filename: 'tiktokCmv2LSnGsavRw52H85kpX2LKcvyEE78V.txt',
+    fallback: 'tiktok-developers-site-verification=Cmv2LSnGsavRw52H85kpX2LKcvyEE78V',
+  },
+];
+
+for (const { filename, fallback } of TIKTOK_VERIFICATION_FILES) {
+  app.get(`/${filename}`, (_req: Request, res: Response) => {
+    const candidates = [
+      path.join(process.cwd(), 'public', filename),
+      path.join(process.cwd(), 'dist', filename),
+    ];
+    const filePath = candidates.find((p) => fs.existsSync(p));
+    const content = filePath ? fs.readFileSync(filePath) : Buffer.from(fallback, 'utf8');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).send(content);
+  });
+}
 
 async function ensureMediaSession(videoId: string, authorHandleHint?: string) {
   const cached = getMediaCache(videoId);

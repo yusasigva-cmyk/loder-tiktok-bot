@@ -13,6 +13,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { apiUrl } from '../utils/api.ts';
 import type { TikTokVideoItem } from '../types.ts';
 import {
   formatCompactNumber,
@@ -95,6 +96,8 @@ export function VideoCard({
   const activeThumbSrc =
     thumbStage === 'proxy'
       ? video.thumbnailProxyUrl
+        ? apiUrl(video.thumbnailProxyUrl)
+        : null
       : thumbStage === 'direct'
       ? video.thumbnailUrl
       : null;

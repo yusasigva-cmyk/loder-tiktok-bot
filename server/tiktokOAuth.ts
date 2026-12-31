@@ -134,22 +134,87 @@ function getOAuthDb(): SqliteDatabase | null {
   }
 }
 
+const DEFAULT_RENDER_BACKEND_URL = 'https://loder-tiktok-bot.onrender.com';
+const DEFAULT_VERCEL_FRONTEND_URL = 'https://loder-tiktok-bot.vercel.app';
+const LEGACY_CLOUD_RUN_HOST_RE = /^ais-(?:dev|pre)-[^/]+\.run\.app$/i;
+
+function normalizeHttpUrl(raw: string | undefined): string | null {
+  const cleaned = (raw || '').trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned || cleaned === '*') return null;
+  const candidate = /^https?:\/\//i.test(cleaned)
+    ? cleaned
+    : /^[a-z0-9.-]+\.[a-z]{2,}(?:\/.*)?$/i.test(cleaned)
+    ? `https://${cleaned}`
+    : '';
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (LEGACY_CLOUD_RUN_HOST_RE.test(parsed.hostname)) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
-  return raw.replace(/\/+$/, '');
+  return normalizeHttpUrl(process.env['APP_URL']) || DEFAULT_RENDER_BACKEND_URL;
 }
 
 export function getExpectedOrigin(): string {
   try {
     return new URL(getAppUrl()).origin;
   } catch {
-    return 'http://localhost:3000';
+    return DEFAULT_RENDER_BACKEND_URL;
   }
+}
+
+function normalizeOrigin(raw: string | undefined): string | null {
+  const url = normalizeHttpUrl(raw);
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getFrontendUrl(): string {
+  return normalizeHttpUrl(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
+}
+
+export function getFrontendOrigin(): string {
+  return normalizeOrigin(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
+}
+
+export function getAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const appOrigin = normalizeOrigin(getAppUrl());
+  if (appOrigin) allowed.add(appOrigin);
+
+  const frontendOrigin = getFrontendOrigin();
+  if (frontendOrigin) allowed.add(frontendOrigin);
+
+  // Always include the production Vercel + Render origins
+  allowed.add(DEFAULT_RENDER_BACKEND_URL);
+  allowed.add(DEFAULT_VERCEL_FRONTEND_URL);
+
+  const extraRaw = (process.env['ALLOWED_ORIGINS'] || '').trim();
+  if (extraRaw) {
+    for (const part of extraRaw.split(',')) {
+      const origin = normalizeOrigin(part);
+      if (origin) allowed.add(origin);
+    }
+  }
+  return allowed;
 }
 
 export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
   if (!originHeader) return false;
-  return originHeader === getExpectedOrigin();
+  const normalized = normalizeOrigin(originHeader);
+  if (!normalized) return false;
+  return getAllowedOrigins().has(normalized);
 }
 
 export function getRedirectUri(callbackPath = '/auth/callback'): string {
@@ -485,6 +550,10 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
     ? { type: 'OAUTH_AUTH_SUCCESS' }
     : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'TikTok doğrulaması başarısız oldu.' };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const frontendOrigin = getFrontendOrigin();
+  const safeTargetOriginJson = JSON.stringify(frontendOrigin).replace(/</g, '\\u003c');
+  const fallbackHref = `${getFrontendUrl()}/`;
+  const safeFallbackHrefJson = JSON.stringify(fallbackHref).replace(/</g, '\\u003c');
   const text = success
     ? 'TikTok hesabı başarıyla bağlandı. Bu pencere otomatik kapanacaktır.'
     : 'TikTok bağlantısı tamamlanamadı. Bu pencereyi kapatıp tekrar deneyebilirsiniz.';
@@ -499,11 +568,15 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
     <script>
       (function () {
         var msg = ${safeJson};
+        var targetOrigin = ${safeTargetOriginJson};
+        var fallbackHref = ${safeFallbackHrefJson};
         if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
+          try {
+            window.opener.postMessage(msg, targetOrigin || window.location.origin);
+          } catch (e) {}
           window.close();
         } else {
-          window.location.href = '/';
+          window.location.href = fallbackHref;
         }
       })();
     </script>

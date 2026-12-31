@@ -12,6 +12,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
+import { apiUrl } from '../utils/api.ts';
 import type {
   SearchHistoryEntry,
   SearchResponsePayload,
@@ -338,7 +339,7 @@ export function SearchView({
                   >
                     {video.thumbnailProxyUrl || video.thumbnailUrl ? (
                       <img
-                        src={video.thumbnailProxyUrl || video.thumbnailUrl || undefined}
+                        src={apiUrl(video.thumbnailProxyUrl || video.thumbnailUrl || '') || undefined}
                         alt={video.title}
                         loading="lazy"
                         referrerPolicy="no-referrer"

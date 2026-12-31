@@ -16,6 +16,7 @@ import type {
   TikTokVideoItem,
   VideoQualityOption,
 } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { isSafeExternalUrl } from '../utils/format.ts';
 import { formatBytes, formatDuration } from '../utils/storage.ts';
 
@@ -70,9 +71,11 @@ export function DownloadSheet({
 
     const controller = new AbortController();
     fetch(
-      `/api/video/download-info/${encodeURIComponent(video.id)}?handle=${encodeURIComponent(
-        video.authorHandle
-      )}`,
+      apiUrl(
+        `/api/video/download-info/${encodeURIComponent(video.id)}?handle=${encodeURIComponent(
+          video.authorHandle
+        )}`
+      ),
       { signal: controller.signal }
     )
       .then(async (res) => {
@@ -145,9 +148,11 @@ export function DownloadSheet({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const url = `/api/video/download/${encodeURIComponent(video.id)}?quality=${encodeURIComponent(
-      selectedQuality.id
-    )}&handle=${encodeURIComponent(video.authorHandle)}`;
+    const url = apiUrl(
+      `/api/video/download/${encodeURIComponent(video.id)}?quality=${encodeURIComponent(
+        selectedQuality.id
+      )}&handle=${encodeURIComponent(video.authorHandle)}`
+    );
 
     const headers: Record<string, string> = {};
     if (resume && receivedRef.current > 0) {
@@ -263,7 +268,7 @@ export function DownloadSheet({
   };
 
   const coverDownloadUrl = video.thumbnailProxyUrl
-    ? `${video.thumbnailProxyUrl}&download=1`
+    ? `${apiUrl(video.thumbnailProxyUrl)}&download=1`
     : null;
   const safeVideoUrl = isSafeExternalUrl(video.url) ? video.url : '#';
 
