@@ -21,12 +21,11 @@ import {
 } from './server/moderationSettings.ts';
 import { privacyPageHandler, termsPageHandler } from './server/legalPages.ts';
 import {
-  getAllowedOrigins,
+  corsAllowlistMiddleware,
   getAppUrl,
   getAuthStatusHandler,
   getAuthUrlHandler,
   getExpectedOrigin,
-  isAllowedRequestOrigin,
   loginRedirectHandler,
   logoutAuthHandler,
   oauthCallbackHandler,
@@ -98,39 +97,8 @@ app.disable('x-powered-by');
 // CRITICAL: Reverse proxies (Railway / AI Studio Nginx) terminate TLS and forward X-Forwarded-Proto: https
 app.set('trust proxy', 1);
 
-// Strict allowlist CORS middleware for split Vercel frontend <-> Railway backend (never wildcard "*")
-app.use((req: Request, res: Response, next) => {
-  const originHeader = req.headers.origin;
-  res.setHeader('Vary', 'Origin');
-
-  if (originHeader && isAllowedRequestOrigin(originHeader)) {
-    const allowedOrigin = getAllowedOrigins().has(originHeader) ? originHeader : null;
-    if (allowedOrigin) {
-      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD');
-      res.setHeader(
-        'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, Range, X-Requested-With'
-      );
-      res.setHeader(
-        'Access-Control-Expose-Headers',
-        'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-File-SHA256, X-Recording-State, X-MP4-FastStart'
-      );
-    }
-  }
-
-  if (req.method === 'OPTIONS') {
-    if (originHeader && !isAllowedRequestOrigin(originHeader)) {
-      res.status(403).json({ error: 'Bu origin adresine CORS izni verilmiyor.' });
-      return;
-    }
-    res.status(204).end();
-    return;
-  }
-
-  next();
-});
+// Strict allowlist CORS middleware for split Vercel / AI Studio frontend <-> Render backend (never wildcard "*")
+app.use(corsAllowlistMiddleware);
 
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());

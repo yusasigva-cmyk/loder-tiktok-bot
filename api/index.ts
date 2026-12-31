@@ -6,6 +6,7 @@ import { Readable } from 'stream';
 import { loadCuratedFeed, runSmartDiscovery } from '../server/discovery.ts';
 import { privacyPageHandler, termsPageHandler } from '../server/legalPages.ts';
 import {
+  corsAllowlistMiddleware,
   getAuthStatusHandler,
   getAuthUrlHandler,
   loginRedirectHandler,
@@ -46,6 +47,7 @@ const PERSISTENT_BACKEND_ERROR =
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.use(corsAllowlistMiddleware);
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 

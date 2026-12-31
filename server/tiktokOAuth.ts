@@ -148,6 +148,10 @@ function getOAuthDb(): SqliteDatabase | null {
 
 const DEFAULT_RENDER_BACKEND_URL = 'https://loder-tiktok-bot.onrender.com';
 const DEFAULT_VERCEL_FRONTEND_URL = 'https://loder-tiktok-bot.vercel.app';
+const DEFAULT_AISTUDIO_DEV_ORIGIN =
+  'https://ais-dev-t445nhxae726hl4tf4q6j5-654097402433.europe-west2.run.app';
+const DEFAULT_AISTUDIO_PRE_ORIGIN =
+  'https://ais-pre-t445nhxae726hl4tf4q6j5-654097402433.europe-west2.run.app';
 const LEGACY_CLOUD_RUN_HOST_RE = /^ais-(?:dev|pre)-[^/]+\.run\.app$/i;
 
 function normalizeHttpUrl(raw: string | undefined): string | null {
@@ -192,12 +196,31 @@ function normalizeOrigin(raw: string | undefined): string | null {
   }
 }
 
+function normalizeAllowedOrigin(raw: string | undefined): string | null {
+  const cleaned = (raw || '').trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned || cleaned === '*' || cleaned.includes('*')) return null;
+  const candidate = /^https?:\/\//i.test(cleaned)
+    ? cleaned
+    : /^[a-z0-9.-]+(?::\d+)?(?:\/.*)?$/i.test(cleaned)
+    ? `https://${cleaned}`
+    : '';
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (!parsed.hostname || parsed.hostname.includes('*')) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export function getFrontendUrl(): string {
   return normalizeHttpUrl(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
 }
 
 export function getFrontendOrigin(): string {
-  return normalizeOrigin(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
+  return normalizeAllowedOrigin(process.env['FRONTEND_URL']) || DEFAULT_VERCEL_FRONTEND_URL;
 }
 
 export function getAllowedOrigins(): Set<string> {
@@ -208,25 +231,66 @@ export function getAllowedOrigins(): Set<string> {
   const frontendOrigin = getFrontendOrigin();
   if (frontendOrigin) allowed.add(frontendOrigin);
 
-  // Always include the production Vercel + Render origins
+  // Exact production and AI Studio frontend origins (never wildcard "*")
   allowed.add(DEFAULT_RENDER_BACKEND_URL);
   allowed.add(DEFAULT_VERCEL_FRONTEND_URL);
+  allowed.add(DEFAULT_AISTUDIO_DEV_ORIGIN);
+  allowed.add(DEFAULT_AISTUDIO_PRE_ORIGIN);
 
   const extraRaw = (process.env['ALLOWED_ORIGINS'] || '').trim();
   if (extraRaw) {
     for (const part of extraRaw.split(',')) {
-      const origin = normalizeOrigin(part);
+      const origin = normalizeAllowedOrigin(part);
       if (origin) allowed.add(origin);
     }
   }
   return allowed;
 }
 
+export function resolveAllowedRequestOrigin(originHeader: string | undefined): string | null {
+  if (!originHeader) return null;
+  const normalized = normalizeAllowedOrigin(originHeader);
+  if (!normalized) return null;
+  return getAllowedOrigins().has(normalized) ? normalized : null;
+}
+
 export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
-  if (!originHeader) return false;
-  const normalized = normalizeOrigin(originHeader);
-  if (!normalized) return false;
-  return getAllowedOrigins().has(normalized);
+  return Boolean(resolveAllowedRequestOrigin(originHeader));
+}
+
+export function corsAllowlistMiddleware(
+  req: Request,
+  res: Response,
+  next: () => void
+): void {
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  res.setHeader('Vary', 'Origin');
+
+  const allowedOrigin = resolveAllowedRequestOrigin(originHeader);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Range, X-Requested-With'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-File-SHA256, X-Recording-State, X-MP4-FastStart'
+    );
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (originHeader && !allowedOrigin) {
+      res.status(403).json({ error: 'Bu origin adresine CORS izni verilmiyor.' });
+      return;
+    }
+    res.status(204).end();
+    return;
+  }
+
+  next();
 }
 
 export function getRedirectUri(callbackPath = '/auth/callback'): string {
@@ -278,10 +342,7 @@ export function createOAuthStateAndPkce(returnOrigin?: string): {
     if (!oldest) break;
     pendingStates.delete(oldest);
   }
-  const safeReturnOrigin =
-    returnOrigin && isAllowedRequestOrigin(returnOrigin)
-      ? normalizeOrigin(returnOrigin) || getFrontendOrigin()
-      : getFrontendOrigin();
+  const safeReturnOrigin = resolveAllowedRequestOrigin(returnOrigin) || getFrontendOrigin();
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
   const { codeVerifier, codeChallenge } = createPkcePair();
@@ -570,10 +631,7 @@ export function renderOAuthCallbackHtml(
     ? { type: 'OAUTH_AUTH_SUCCESS' }
     : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'TikTok doğrulaması başarısız oldu.' };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
-  const safeTargetOrigin =
-    returnOrigin && isAllowedRequestOrigin(returnOrigin)
-      ? normalizeOrigin(returnOrigin) || getFrontendOrigin()
-      : getFrontendOrigin();
+  const safeTargetOrigin = resolveAllowedRequestOrigin(returnOrigin) || getFrontendOrigin();
   const safeTargetOriginJson = JSON.stringify(safeTargetOrigin).replace(/</g, '\\u003c');
   const fallbackHref = `${safeTargetOrigin}/?tiktok_auth=${success ? 'success' : 'error'}`;
   const safeFallbackHrefJson = JSON.stringify(fallbackHref).replace(/</g, '\\u003c');
