@@ -165,6 +165,7 @@ class ConfiguredHttpModerationExecutor implements ModerationActionExecutor {
 
 export class ModerationActionManager {
   private readonly cooldowns = new Map<string, number>();
+  private readonly aliasToKey = new Map<string, string>();
   private readonly inFlight = new Set<string>();
   private readonly executor: ModerationActionExecutor;
   private readonly maxTrackedCooldowns = 3000;
@@ -177,20 +178,45 @@ export class ModerationActionManager {
     return getModerationCapabilities(this.executor);
   }
 
-  public getCooldownUntil(roomHandle: string, uniqueId: string, now = Date.now()): string | null {
-    const key = this.makeKey(roomHandle, uniqueId);
-    const until = this.cooldowns.get(key);
-    if (!until || until <= now) {
-      if (until) this.cooldowns.delete(key);
-      return null;
+  public getCooldownUntil(
+    roomHandle: string,
+    uniqueId: string,
+    now = Date.now(),
+    userId?: string | null
+  ): string | null {
+    const candidates: string[] = [];
+    if (userId) {
+      candidates.push(this.makeKey(roomHandle, `uid:${userId}`));
+      candidates.push(this.makeKey(roomHandle, userId));
     }
-    return new Date(until).toISOString();
+    const handleKey = this.makeKey(roomHandle, uniqueId);
+    const mappedKey = this.aliasToKey.get(handleKey);
+    if (mappedKey) candidates.push(mappedKey);
+    candidates.push(handleKey);
+
+    for (const key of candidates) {
+      const until = this.cooldowns.get(key);
+      if (!until) continue;
+      if (until <= now) {
+        this.cooldowns.delete(key);
+        if (mappedKey === key) this.aliasToKey.delete(handleKey);
+        continue;
+      }
+      return new Date(until).toISOString();
+    }
+    if (mappedKey && !this.cooldowns.has(mappedKey)) {
+      this.aliasToKey.delete(handleKey);
+    }
+    return null;
   }
 
   public resetRoom(roomHandle: string): void {
     const prefix = `${roomHandle.toLowerCase().replace(/^@/, '')}::`;
     for (const key of this.cooldowns.keys()) {
       if (key.startsWith(prefix)) this.cooldowns.delete(key);
+    }
+    for (const key of this.aliasToKey.keys()) {
+      if (key.startsWith(prefix)) this.aliasToKey.delete(key);
     }
     for (const key of this.inFlight) {
       if (key.startsWith(prefix)) this.inFlight.delete(key);
@@ -199,6 +225,7 @@ export class ModerationActionManager {
 
   public clearAll(): void {
     this.cooldowns.clear();
+    this.aliasToKey.clear();
     this.inFlight.clear();
   }
 
@@ -208,7 +235,8 @@ export class ModerationActionManager {
       : Date.now();
     const durationMinutes = Math.max(1, Math.min(60, Math.round(req.durationMinutes || 5)));
     const cooldownMs = Math.max(30, Math.min(3600, Math.round(req.cooldownSec || 300))) * 1000;
-    const key = this.makeKey(req.roomHandle, req.userId || req.uniqueId);
+    const handleKey = this.makeKey(req.roomHandle, req.uniqueId);
+    const key = req.userId ? this.makeKey(req.roomHandle, `uid:${req.userId}`) : handleKey;
     const caps = this.getCapabilities();
 
     // 1. Strict exemption guard: hosts, moderators, and whitelisted users are NEVER punished
@@ -239,9 +267,19 @@ export class ModerationActionManager {
       };
     }
 
-    // 3. Duplicate punishment & concurrent request guard
-    const existingUntil = this.cooldowns.get(key) ?? 0;
-    if (existingUntil > now || this.inFlight.has(key)) {
+    // 3. Duplicate punishment & concurrent request guard (matches either userId or uniqueId alias)
+    const mappedAliasKey = this.aliasToKey.get(handleKey);
+    const existingUntil = Math.max(
+      this.cooldowns.get(key) ?? 0,
+      this.cooldowns.get(handleKey) ?? 0,
+      mappedAliasKey ? (this.cooldowns.get(mappedAliasKey) ?? 0) : 0
+    );
+    const isBusy =
+      this.inFlight.has(key) ||
+      this.inFlight.has(handleKey) ||
+      Boolean(mappedAliasKey && this.inFlight.has(mappedAliasKey));
+
+    if (existingUntil > now || isBusy) {
       return {
         actionStatus: 'skipped_duplicate',
         actionDetail: `Bu kullanıcı için tekrar ceza engellendi (bekleme süresi aktif).`,
@@ -254,7 +292,7 @@ export class ModerationActionManager {
 
     // 4. Alert-only mode when automatic punishment is switched off
     if (!autoPunishEnabled) {
-      this.recordCooldown(key, now + cooldownMs, now);
+      this.recordCooldown(key, now + cooldownMs, now, handleKey);
       return {
         actionStatus: 'alert_only',
         actionDetail: `Otomatik susturma kapalı — ${durationMinutes} dk susturma önerisi moderatöre bildirildi.`,
@@ -267,7 +305,7 @@ export class ModerationActionManager {
 
     // 5. Honest TikTok API permission check — NEVER fake success!
     if (!caps.officialMuteSupported) {
-      this.recordCooldown(key, now + cooldownMs, now);
+      this.recordCooldown(key, now + cooldownMs, now, handleKey);
       return {
         actionStatus: 'unsupported_no_api_permission',
         actionDetail: `TikTok resmî API susturma yetkisi bulunmuyor — ${durationMinutes} dk susturma uygulanamadı, moderatöre bildirim gönderildi.`,
@@ -291,7 +329,7 @@ export class ModerationActionManager {
         category: req.category,
       });
 
-      this.recordCooldown(key, now + cooldownMs, now);
+      this.recordCooldown(key, now + cooldownMs, now, handleKey);
 
       if (outcome.ok) {
         return {
@@ -314,7 +352,7 @@ export class ModerationActionManager {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bilinmeyen hata';
-      this.recordCooldown(key, now + cooldownMs, now);
+      this.recordCooldown(key, now + cooldownMs, now, handleKey);
       return {
         actionStatus: 'failed',
         actionDetail: `Susturma işlemi hata verdi (${msg.slice(0, 120)}); moderatöre bildirim gönderildi.`,
@@ -332,15 +370,25 @@ export class ModerationActionManager {
     return `${roomHandle.toLowerCase().replace(/^@/, '')}::${identity.toLowerCase().replace(/^@/, '')}`;
   }
 
-  private recordCooldown(key: string, untilMs: number, now: number): void {
+  private recordCooldown(key: string, untilMs: number, now: number, aliasKey?: string): void {
     this.cooldowns.delete(key);
     this.cooldowns.set(key, untilMs);
+    if (aliasKey && aliasKey !== key) {
+      this.aliasToKey.set(aliasKey, key);
+    }
     if (this.cooldowns.size > this.maxTrackedCooldowns) {
       for (const [k, exp] of this.cooldowns) {
         if (exp <= now || this.cooldowns.size > this.maxTrackedCooldowns) {
           this.cooldowns.delete(k);
         }
         if (this.cooldowns.size <= this.maxTrackedCooldowns) break;
+      }
+    }
+    if (this.aliasToKey.size > this.maxTrackedCooldowns) {
+      for (const [alias, target] of this.aliasToKey) {
+        if (!this.cooldowns.has(target)) {
+          this.aliasToKey.delete(alias);
+        }
       }
     }
   }

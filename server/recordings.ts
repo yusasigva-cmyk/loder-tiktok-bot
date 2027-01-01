@@ -1473,7 +1473,7 @@ function spawnSegmentCapture(
         const latest = await fetchTikTokLiveStatus(session.handle, { verifyStream: true });
         if (session.stopping || session.paused) return;
 
-        if (!latest.isLive) {
+        if (!latest.isLive && latest.errorCode === 'stream_ended' && latest.statusCode === 4) {
           session.record.warningMessage =
             'Yayın sona erdi — kayıt otomatik olarak tamamlandı ve arşive taşındı.';
           await finalizeRecording(session.id, 'completed');

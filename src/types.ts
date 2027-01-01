@@ -226,12 +226,16 @@ export type ModerationViolationCategory =
   | 'spam'
   | 'profanity'
   | 'harassment'
+  | 'threat'
+  | 'scam'
   | 'scam_link'
   | 'advertising'
   | 'blacklisted_word'
   | 'blacklisted_user';
 
 export type ModerationSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export type ModerationDetectionSource = 'rules' | 'gemini' | 'hybrid';
 
 export type ModerationActionStatus =
   | 'alert_only'
@@ -242,6 +246,50 @@ export type ModerationActionStatus =
   | 'skipped_duplicate'
   | 'skipped_disabled'
   | 'disconnected_safe';
+
+export type ModerationTargetAction = 'warn' | 'mute' | 'suggest_blacklist';
+
+export type ModerationEscalationStage =
+  | 'warn'
+  | 'mute_short'
+  | 'mute_long'
+  | 'suggest_blacklist';
+
+export interface ModerationAdminAuthStatus {
+  required: boolean;
+  authorized: boolean;
+  method: 'oauth_session' | 'admin_token' | null;
+  tokenConfigured: boolean;
+  openIdRestrictionActive: boolean;
+  cookieSession?: boolean;
+}
+
+export interface ModerationAiRuntimeStats {
+  configured: boolean;
+  enabled: boolean;
+  model: string;
+  totalRequests: number;
+  cacheHits: number;
+  queueDepth: number;
+  maxQueueSize: number;
+  rateLimitedCount: number;
+  errorCount: number;
+  skippedNormalCount: number;
+  avgLatencyMs: number;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  circuitOpenUntil: string | null;
+}
+
+export interface ModerationUserNote {
+  id: string;
+  handle: string;
+  uniqueId: string;
+  note: string;
+  author: string;
+  createdAt: string;
+}
 
 export interface ModerationSettings {
   enabled: boolean;
@@ -254,10 +302,18 @@ export interface ModerationSettings {
   autoPunishEnabled: boolean;
   muteDurationMinutes: number;
   punishmentCooldownSec: number;
+  escalationEnabled: boolean;
+  escalationWarnThreshold: number;
+  escalationShortMuteThreshold: number;
+  escalationShortMuteMinutes: number;
+  escalationLongMuteThreshold: number;
+  escalationLongMuteMinutes: number;
+  escalationBlacklistThreshold: number;
   aiClassifierEnabled: boolean;
   bannedWords: string[];
   whitelistUsers: string[];
   blacklistUsers: string[];
+  appModerators?: string[];
   updatedAt: string;
 }
 
@@ -283,8 +339,15 @@ export interface ModerationActionRecord {
   reason: string;
   confidence: number;
   repeatCount: number | null;
-  targetAction: 'mute';
+  targetAction: ModerationTargetAction;
   muteDurationMinutes: number;
+  violationCount?: number | null;
+  escalationStage?: ModerationEscalationStage | null;
+  allCategories?: ModerationViolationCategory[];
+  source?: ModerationDetectionSource;
+  aiUsed?: boolean;
+  aiModel?: string | null;
+  aiLatencyMs?: number | null;
   actionStatus: ModerationActionStatus;
   actionDetail: string;
   officialApiSupported: boolean;
@@ -302,6 +365,9 @@ export interface ModerationUserHistorySummary {
   lastMessage: string;
   lastActionStatus: ModerationActionStatus;
   activeCooldownUntil: string | null;
+  highestRiskLevel?: ModerationSeverity;
+  notesCount?: number;
+  latestNote?: string | null;
   categories: Partial<Record<ModerationViolationCategory, number>>;
 }
 
@@ -319,6 +385,7 @@ export interface ModerationStats {
   safeModeActive: boolean;
   connectedRooms: string[];
   trackedUsers: number;
+  aiStats?: ModerationAiRuntimeStats;
 }
 
 export interface TikTokUserProfile {

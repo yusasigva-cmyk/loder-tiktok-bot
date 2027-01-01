@@ -273,11 +273,11 @@ export function corsAllowlistMiddleware(
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, Range, X-Requested-With'
+      'Content-Type, Authorization, Range, X-Requested-With, X-Moderation-Admin-Token'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-File-SHA256, X-Recording-State, X-MP4-FastStart'
+      'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-File-SHA256, X-Recording-State, X-MP4-FastStart, X-Backup-File-Count'
     );
   }
 
@@ -471,6 +471,15 @@ function loadSession(sessionId: string | undefined): StoredSessionData | null {
   } catch {
     return null;
   }
+}
+
+export function getAuthenticatedOAuthOpenId(req: Request): string | null {
+  const sessionId = (req.cookies as Record<string, string | undefined> | undefined)?.[
+    SESSION_COOKIE_NAME
+  ];
+  const session = loadSession(sessionId);
+  if (!session || session.sessionExpiresAtMs <= Date.now()) return null;
+  return session.openId || null;
 }
 
 function deleteSession(sessionId: string | undefined): void {
@@ -967,7 +976,7 @@ export async function getAuthStatusHandler(req: Request, res: Response): Promise
 }
 
 export async function refreshAuthHandler(req: Request, res: Response): Promise<void> {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(resolveRequestOrigin(req))) {
     res.status(403).json({ error: 'Geçersiz istek kaynağı.' });
     return;
   }
@@ -1017,7 +1026,7 @@ export async function refreshAuthHandler(req: Request, res: Response): Promise<v
 }
 
 export async function logoutAuthHandler(req: Request, res: Response): Promise<void> {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(resolveRequestOrigin(req))) {
     res.status(403).json({ error: 'Geçersiz istek kaynağı.' });
     return;
   }

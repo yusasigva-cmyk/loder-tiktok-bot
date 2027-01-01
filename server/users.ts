@@ -1,8 +1,11 @@
 import {
-  IsLiveRouteConfig,
-  RoomIdRouteConfig,
-  TikTokLiveConnection,
-} from 'tiktok-live-connector';
+  clearCachedRoomId,
+  extractRoomStateFromSigiHtml,
+  fetchAuthoritativeTikTokRoom,
+  isValidRoomId,
+  setCachedRoomId,
+  syncEulerRouteConfig,
+} from './tiktokLiveResolver.ts';
 import type {
   LiveStreamErrorCode,
   LiveStreamOption,
@@ -23,9 +26,7 @@ import {
   type DiscoveredTikTokCandidate,
 } from './tiktok.ts';
 
-// Skip paid-only Euler Stream fallback routes during live status/roomId lookups
-IsLiveRouteConfig.skipFetchRoomIdFromEulerRoute = true;
-RoomIdRouteConfig.skipFetchRoomIdFromEulerRoute = true;
+syncEulerRouteConfig();
 
 const VERIFIED_LIVE_CACHE_TTL_MS = 90_000;
 const verifiedLiveStatusCache = new Map<string, { status: TikTokLiveStatus; cachedAt: number }>();
@@ -553,183 +554,142 @@ async function finalizeLiveStatusFromCandidates(params: {
 }
 
 /**
- * Queries real live room info via tiktok-live-connector (rotates browser presets automatically)
- * when TikTok returns stripped HTML SIGI_STATE shells.
+ * Queries real live room info via the shared authoritative resolver
+ * (AppLinks/profile roomId extraction + direct Webcast fetchRoomInfo(roomId)).
  */
-async function fetchLiveStatusViaConnector(
+async function fetchLiveStatusViaAuthoritativeResolver(
   handle: string,
   verifyStream: boolean,
   checkedAt: string
-): Promise<{ status: TikTokLiveStatus; authoritative: boolean } | null> {
-  const signApiKey = process.env.EULERSTREAM_API_KEY?.trim() || undefined;
+): Promise<
+  | { kind: 'resolved'; status: TikTokLiveStatus }
+  | { kind: 'error'; errorCode: 'stream_restricted' | 'network_error'; message: string }
+> {
+  const res = await fetchAuthoritativeTikTokRoom(handle);
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const conn = new TikTokLiveConnection(handle, {
-        enableExtendedGiftInfo: false,
-        ...(signApiKey ? { signApiKey } : {}),
-      });
-      const resp = (await conn.fetchRoomInfo()) as {
-        status_code?: number;
-        data?: {
-          id_str?: string;
-          id?: number | string;
-          status?: number;
-          title?: string;
-          user_count?: number;
-          create_time?: number | string;
-          owner?: {
-            display_id?: string;
-            nickname?: string;
-            avatar_thumb?: { url_list?: string[] };
-            avatar_medium?: { url_list?: string[] };
-          };
-          cover?: { url_list?: string[] };
-          stream_url?: {
-            hls_pull_url?: string;
-            flv_pull_url?: string;
-            live_core_sdk_data?: { pull_data?: { stream_data?: string } };
-          };
-        };
-      } | null;
+  if (res.kind === 'error') {
+    return { kind: 'error', errorCode: res.errorCode, message: res.message };
+  }
 
-      const d = resp?.data;
-      if (!d || typeof d.status !== 'number') {
-        continue;
-      }
+  const d = res.data;
+  const cleanHandle = (d?.owner?.display_id || handle).replace(/^@/, '');
+  const nickname = (d?.owner?.nickname || cleanHandle).trim();
+  const rawAvatar =
+    d?.owner?.avatar_medium?.url_list?.[0] || d?.owner?.avatar_thumb?.url_list?.[0] || null;
+  const avatarUrl = rawAvatar && isAllowedThumbnailUrl(rawAvatar) ? rawAvatar : null;
+  const rawCover = d?.cover?.url_list?.[0] || null;
+  const coverUrl = rawCover && isAllowedThumbnailUrl(rawCover) ? rawCover : avatarUrl;
+  const roomId = isValidRoomId(res.roomId) ? res.roomId : null;
+  const title = (d?.title || '').trim();
+  const languageHint = detectLiveLanguageHint(cleanHandle, title, nickname);
+  const canonicalLiveUrl = `https://www.tiktok.com/@${cleanHandle}/live`;
 
-      const cleanHandle = (d.owner?.display_id || handle).replace(/^@/, '');
-      const nickname = (d.owner?.nickname || cleanHandle).trim();
-      const rawAvatar =
-        d.owner?.avatar_medium?.url_list?.[0] || d.owner?.avatar_thumb?.url_list?.[0] || null;
-      const avatarUrl = rawAvatar && isAllowedThumbnailUrl(rawAvatar) ? rawAvatar : null;
-      const rawCover = d.cover?.url_list?.[0] || null;
-      const coverUrl = rawCover && isAllowedThumbnailUrl(rawCover) ? rawCover : avatarUrl;
-      const rawRoomId = d.id_str || (d.id !== undefined ? String(d.id) : null);
-      const roomId = rawRoomId && rawRoomId !== '0' ? String(rawRoomId) : null;
-      const title = (d.title || '').trim();
-      const languageHint = detectLiveLanguageHint(cleanHandle, title, nickname);
-      const canonicalLiveUrl = `https://www.tiktok.com/@${cleanHandle}/live`;
-
-      if (d.status !== 2) {
-        verifiedLiveStatusCache.delete(cleanHandle.toLowerCase());
-        return {
-          authoritative: true,
-          status: {
-            handle: cleanHandle,
-            nickname,
-            avatarUrl,
-            avatarProxyUrl: buildThumbnailProxyUrl(avatarUrl),
-            isLive: false,
-            statusCode: d.status,
-            roomId,
-            title,
-            viewerCount: null,
-            coverUrl,
-            coverProxyUrl: buildThumbnailProxyUrl(coverUrl),
-            liveUrl: canonicalLiveUrl,
-            startedAt: null,
-            languageHint,
-            playbackSupported: false,
-            streamAvailable: false,
-            streamFormat: 'none',
-            streamProxyUrl: null,
-            streamQuality: null,
-            streamResolution: null,
-            streamCodec: null,
-            streamMimeType: null,
-            streamOptions: [],
-            embedSupported: false,
-            errorCode: 'stream_ended',
-            errorMessage: LIVE_ERROR_MESSAGES.stream_ended,
-            statusNote: LIVE_ERROR_MESSAGES.stream_ended,
-            checkedAt,
-            streamCheckedAt: null,
-          },
-        };
-      }
-
-      const startSec = toSafeNum(d.create_time);
-      const startedAt =
-        startSec && startSec > 1_450_000_000 ? new Date(startSec * 1000).toISOString() : null;
-      const viewerCount = toSafeNum(d.user_count);
-
-      const parsed = parseLivePullStreams(d.stream_url?.live_core_sdk_data?.pull_data?.stream_data);
-      const candidates = [...parsed.candidates];
-      let hadAnyRawUrl = parsed.hadAnyRawUrl;
-      let hadInvalidUrl = parsed.hadInvalidUrl;
-
-      // Direct fallback URLs from stream_url if live_core_sdk_data is absent
-      if (candidates.length === 0) {
-        const directHls = d.stream_url?.hls_pull_url?.trim() || '';
-        if (directHls) {
-          hadAnyRawUrl = true;
-          if (isAllowedLiveStreamUrl(directHls)) {
-            candidates.push({
-              quality: 'origin',
-              format: 'hls',
-              upstreamUrl: directHls,
-              resolution: null,
-              vcodec: null,
-              bitrate: null,
-            });
-          } else {
-            hadInvalidUrl = true;
-          }
-        }
-        const directFlv = d.stream_url?.flv_pull_url?.trim() || '';
-        if (directFlv) {
-          hadAnyRawUrl = true;
-          if (isAllowedLiveStreamUrl(directFlv)) {
-            candidates.push({
-              quality: 'origin',
-              format: 'flv',
-              upstreamUrl: directFlv,
-              resolution: null,
-              vcodec: null,
-              bitrate: null,
-            });
-          } else {
-            hadInvalidUrl = true;
-          }
-        }
-      }
-
-      const status = await finalizeLiveStatusFromCandidates({
+  if (res.kind === 'offline') {
+    verifiedLiveStatusCache.delete(handle.toLowerCase());
+    verifiedLiveStatusCache.delete(cleanHandle.toLowerCase());
+    return {
+      kind: 'resolved',
+      status: {
         handle: cleanHandle,
         nickname,
         avatarUrl,
-        coverUrl,
+        avatarProxyUrl: buildThumbnailProxyUrl(avatarUrl),
+        isLive: false,
+        statusCode: 4,
         roomId,
         title,
-        viewerCount,
-        startedAt,
-        statusCode: 2,
+        viewerCount: null,
+        coverUrl,
+        coverProxyUrl: buildThumbnailProxyUrl(coverUrl),
+        liveUrl: canonicalLiveUrl,
+        startedAt: null,
         languageHint,
-        isSubOnly: false,
-        cookieHeader: '',
-        candidates,
-        hadAnyRawUrl,
-        hadInvalidUrl,
-        verifyStream,
+        playbackSupported: false,
+        streamAvailable: false,
+        streamFormat: 'none',
+        streamProxyUrl: null,
+        streamQuality: null,
+        streamResolution: null,
+        streamCodec: null,
+        streamMimeType: null,
+        streamOptions: [],
+        embedSupported: false,
+        errorCode: 'stream_ended',
+        errorMessage: LIVE_ERROR_MESSAGES.stream_ended,
+        statusNote: LIVE_ERROR_MESSAGES.stream_ended,
         checkedAt,
-      });
+        streamCheckedAt: null,
+      },
+    };
+  }
 
-      return { authoritative: true, status };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || '');
-      // Explicit offline response from TikTok does not need retrying
-      if (/offline|isn't online|UserOfflineError/i.test(msg)) {
-        verifiedLiveStatusCache.delete(handle.toLowerCase());
-        return null;
+  const liveData = res.data;
+  const startSec = toSafeNum(liveData.create_time);
+  const startedAt =
+    startSec && startSec > 1_450_000_000 ? new Date(startSec * 1000).toISOString() : null;
+  const viewerCount = toSafeNum(liveData.user_count);
+
+  const parsed = parseLivePullStreams(liveData.stream_url?.live_core_sdk_data?.pull_data?.stream_data);
+  const candidates = [...parsed.candidates];
+  let hadAnyRawUrl = parsed.hadAnyRawUrl;
+  let hadInvalidUrl = parsed.hadInvalidUrl;
+
+  if (candidates.length === 0) {
+    const directHls = liveData.stream_url?.hls_pull_url?.trim() || '';
+    if (directHls) {
+      hadAnyRawUrl = true;
+      if (isAllowedLiveStreamUrl(directHls)) {
+        candidates.push({
+          quality: 'origin',
+          format: 'hls',
+          upstreamUrl: directHls,
+          resolution: null,
+          vcodec: null,
+          bitrate: null,
+        });
+      } else {
+        hadInvalidUrl = true;
       }
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 250));
+    }
+    const directFlv = liveData.stream_url?.flv_pull_url?.trim() || '';
+    if (directFlv) {
+      hadAnyRawUrl = true;
+      if (isAllowedLiveStreamUrl(directFlv)) {
+        candidates.push({
+          quality: 'origin',
+          format: 'flv',
+          upstreamUrl: directFlv,
+          resolution: null,
+          vcodec: null,
+          bitrate: null,
+        });
+      } else {
+        hadInvalidUrl = true;
       }
     }
   }
 
-  return null;
+  const status = await finalizeLiveStatusFromCandidates({
+    handle: cleanHandle,
+    nickname,
+    avatarUrl,
+    coverUrl,
+    roomId,
+    title,
+    viewerCount,
+    startedAt,
+    statusCode: 2,
+    languageHint,
+    isSubOnly: liveData.live_sub_only === 1,
+    cookieHeader: '',
+    candidates,
+    hadAnyRawUrl,
+    hadInvalidUrl,
+    verifyStream,
+    checkedAt,
+  });
+
+  return { kind: 'resolved', status };
 }
 
 /**
@@ -779,11 +739,21 @@ export async function fetchTikTokLiveStatus(
 
   if (!handle) return offlineFallback;
 
-  let htmlFailedOrStripped = false;
-  let httpRestricted = false;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  // Primary path: authoritative roomId resolver + direct Webcast fetchRoomInfo(roomId).
+  // Fast, accurate, and unaffected by TikTok stripping desktop SIGI_STATE HTML.
+  const authoritativeRes = await fetchLiveStatusViaAuthoritativeResolver(
+    handle,
+    verifyStream,
+    checkedAt
+  );
+  if (authoritativeRes.kind === 'resolved') {
+    return authoritativeRes.status;
+  }
 
+  // Secondary fallback: legacy desktop SIGI_STATE HTML (in case region/IP still serves it)
+  let httpRestricted = authoritativeRes.errorCode === 'stream_restricted';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
   try {
     const res = await fetch(liveUrl, {
       method: 'GET',
@@ -794,10 +764,8 @@ export async function fetchTikTokLiveStatus(
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
     });
-
     if (!res.ok) {
-      htmlFailedOrStripped = true;
-      httpRestricted = res.status === 403;
+      if (res.status === 401 || res.status === 403) httpRestricted = true;
     } else {
       const cookieHeader = (
         typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : []
@@ -805,167 +773,120 @@ export async function fetchTikTokLiveStatus(
         .map((c) => c.split(';')[0])
         .filter(Boolean)
         .join('; ');
-
       const html = await res.text();
-      const sigiMatch = html.match(/<script id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/);
-      if (!sigiMatch) {
-        htmlFailedOrStripped = true;
-      } else {
-        const sigi = JSON.parse(sigiMatch[1]) as {
-          LiveRoom?: {
-            liveRoomUserInfo?: {
-              user?: {
-                uniqueId?: string;
-                nickname?: string;
-                avatarLarger?: string;
-                avatarMedium?: string;
-                roomId?: string;
-              };
-              liveRoom?: {
-                status?: number;
-                title?: string;
-                startTime?: number | string;
-                coverUrl?: string;
-                liveSubOnly?: number;
-                liveRoomStats?: {
-                  userCount?: number;
-                };
-                streamData?: {
-                  pull_data?: {
-                    stream_data?: string;
-                  };
-                };
-              };
-            };
+      const parsedSigi = extractRoomStateFromSigiHtml(html);
+      if (parsedSigi) {
+        const cleanHandle = (parsedSigi.handle || handle).replace(/^@/, '');
+        const nickname = (parsedSigi.nickname || cleanHandle).trim();
+        const avatarUrl =
+          parsedSigi.avatarUrl && isAllowedThumbnailUrl(parsedSigi.avatarUrl)
+            ? parsedSigi.avatarUrl
+            : null;
+        const coverUrl =
+          parsedSigi.coverUrl && isAllowedThumbnailUrl(parsedSigi.coverUrl)
+            ? parsedSigi.coverUrl
+            : avatarUrl;
+        const startedAt =
+          parsedSigi.startedAtSec && parsedSigi.startedAtSec > 1_450_000_000
+            ? new Date(parsedSigi.startedAtSec * 1000).toISOString()
+            : null;
+        const languageHint = detectLiveLanguageHint(cleanHandle, parsedSigi.title, nickname);
+        const canonicalLiveUrl = `https://www.tiktok.com/@${cleanHandle}/live`;
+
+        if (parsedSigi.roomId) {
+          setCachedRoomId(cleanHandle, parsedSigi.roomId);
+        }
+
+        if (parsedSigi.statusCode === 2) {
+          const { candidates, hadAnyRawUrl, hadInvalidUrl } = parseLivePullStreams(
+            parsedSigi.streamDataJson
+          );
+          return await finalizeLiveStatusFromCandidates({
+            handle: cleanHandle,
+            nickname,
+            avatarUrl,
+            coverUrl,
+            roomId: parsedSigi.roomId,
+            title: parsedSigi.title,
+            viewerCount: parsedSigi.viewerCount,
+            startedAt,
+            statusCode: 2,
+            languageHint,
+            isSubOnly: parsedSigi.isSubOnly,
+            cookieHeader,
+            candidates,
+            hadAnyRawUrl,
+            hadInvalidUrl,
+            verifyStream,
+            checkedAt,
+          });
+        }
+
+        if (parsedSigi.statusCode === 4) {
+          clearCachedRoomId(cleanHandle);
+          verifiedLiveStatusCache.delete(cleanHandle.toLowerCase());
+          return {
+            handle: cleanHandle,
+            nickname,
+            avatarUrl,
+            avatarProxyUrl: buildThumbnailProxyUrl(avatarUrl),
+            isLive: false,
+            statusCode: 4,
+            roomId: parsedSigi.roomId,
+            title: parsedSigi.title,
+            viewerCount: null,
+            coverUrl,
+            coverProxyUrl: buildThumbnailProxyUrl(coverUrl),
+            liveUrl: canonicalLiveUrl,
+            startedAt,
+            languageHint,
+            playbackSupported: false,
+            streamAvailable: false,
+            streamFormat: 'none',
+            streamProxyUrl: null,
+            streamQuality: null,
+            streamResolution: null,
+            streamCodec: null,
+            streamMimeType: null,
+            streamOptions: [],
+            embedSupported: false,
+            errorCode: 'stream_ended',
+            errorMessage: LIVE_ERROR_MESSAGES.stream_ended,
+            statusNote: LIVE_ERROR_MESSAGES.stream_ended,
+            checkedAt,
+            streamCheckedAt: null,
           };
-        };
-
-        const info = sigi.LiveRoom?.liveRoomUserInfo;
-        if (!info) {
-          htmlFailedOrStripped = true;
-        } else {
-          const statusCode = typeof info.liveRoom?.status === 'number' ? info.liveRoom.status : null;
-          const isLive = statusCode === 2;
-          const userObj = info.user;
-          const roomObj = info.liveRoom;
-          const cleanHandle = (userObj?.uniqueId || handle).replace(/^@/, '');
-          const nickname = (userObj?.nickname || cleanHandle).trim();
-          const rawAvatar = userObj?.avatarMedium || userObj?.avatarLarger || null;
-          const avatarUrl = rawAvatar && isAllowedThumbnailUrl(rawAvatar) ? rawAvatar : null;
-          const rawCover = roomObj?.coverUrl || null;
-          const coverUrl = rawCover && isAllowedThumbnailUrl(rawCover) ? rawCover : avatarUrl;
-          const startSec = toSafeNum(roomObj?.startTime);
-          const startedAt =
-            startSec && startSec > 1_450_000_000 ? new Date(startSec * 1000).toISOString() : null;
-          const viewerCount = isLive ? toSafeNum(roomObj?.liveRoomStats?.userCount) : null;
-          const title = (roomObj?.title || '').trim();
-          const rawRoomId = userObj?.roomId ? String(userObj.roomId) : null;
-          const roomId = rawRoomId && rawRoomId !== '0' ? rawRoomId : null;
-          const languageHint = detectLiveLanguageHint(cleanHandle, title, nickname);
-          const canonicalLiveUrl = `https://www.tiktok.com/@${cleanHandle}/live`;
-
-          if (isLive) {
-            const { candidates, hadAnyRawUrl, hadInvalidUrl } = parseLivePullStreams(
-              roomObj?.streamData?.pull_data?.stream_data
-            );
-            return await finalizeLiveStatusFromCandidates({
-              handle: cleanHandle,
-              nickname,
-              avatarUrl,
-              coverUrl,
-              roomId,
-              title,
-              viewerCount,
-              startedAt,
-              statusCode,
-              languageHint,
-              isSubOnly: roomObj?.liveSubOnly === 1,
-              cookieHeader,
-              candidates,
-              hadAnyRawUrl,
-              hadInvalidUrl,
-              verifyStream,
-              checkedAt,
-            });
-          }
-
-          // Authoritative ended status from TikTok (status === 4)
-          if (statusCode === 4) {
-            verifiedLiveStatusCache.delete(cleanHandle.toLowerCase());
-            return {
-              handle: cleanHandle,
-              nickname,
-              avatarUrl,
-              avatarProxyUrl: buildThumbnailProxyUrl(avatarUrl),
-              isLive: false,
-              statusCode,
-              roomId,
-              title,
-              viewerCount: null,
-              coverUrl,
-              coverProxyUrl: buildThumbnailProxyUrl(coverUrl),
-              liveUrl: canonicalLiveUrl,
-              startedAt,
-              languageHint,
-              playbackSupported: false,
-              streamAvailable: false,
-              streamFormat: 'none',
-              streamProxyUrl: null,
-              streamQuality: null,
-              streamResolution: null,
-              streamCodec: null,
-              streamMimeType: null,
-              streamOptions: [],
-              embedSupported: false,
-              errorCode: 'stream_ended',
-              errorMessage: LIVE_ERROR_MESSAGES.stream_ended,
-              statusNote: LIVE_ERROR_MESSAGES.stream_ended,
-              checkedAt,
-              streamCheckedAt: null,
-            };
-          }
-
-          // Ambiguous or stripped HTML status -> fall back to connector lookup!
-          htmlFailedOrStripped = true;
         }
       }
     }
   } catch {
-    htmlFailedOrStripped = true;
+    // Fall through to honest error/grace return below
   } finally {
     clearTimeout(timer);
   }
 
-  // Real fallback via tiktok-live-connector fetchRoomInfo()
-  if (htmlFailedOrStripped) {
-    const connectorRes = await fetchLiveStatusViaConnector(handle, verifyStream, checkedAt);
-    if (connectorRes?.authoritative) {
-      return connectorRes.status;
-    }
-
-    // If TikTok transiently blocked both probes, avoid falsely marking a recently verified live streamer offline
-    const recentLive = verifiedLiveStatusCache.get(handle.toLowerCase());
-    if (
-      !verifyStream &&
-      recentLive &&
-      Date.now() - recentLive.cachedAt < VERIFIED_LIVE_CACHE_TTL_MS
-    ) {
-      return { ...recentLive.status, checkedAt };
-    }
-
-    return {
-      ...offlineFallback,
-      errorCode: httpRestricted ? 'stream_restricted' : 'network_error',
-      errorMessage: httpRestricted
-        ? LIVE_ERROR_MESSAGES.stream_restricted
-        : 'TikTok canlı yayın durumu şu anda doğrulanamadı (geçici erişim kısıtı).',
-      statusNote: httpRestricted
-        ? LIVE_ERROR_MESSAGES.stream_restricted
-        : 'TikTok canlı yayın durumu şu anda doğrulanamadı (geçici erişim kısıtı).',
-    };
+  // Never falsely report a recently verified LIVE streamer as offline during a transient block
+  const recentLive = verifiedLiveStatusCache.get(handle.toLowerCase());
+  if (
+    !verifyStream &&
+    recentLive &&
+    Date.now() - recentLive.cachedAt < VERIFIED_LIVE_CACHE_TTL_MS
+  ) {
+    return { ...recentLive.status, checkedAt };
   }
 
-  return offlineFallback;
+  return {
+    ...offlineFallback,
+    errorCode: httpRestricted ? 'stream_restricted' : 'network_error',
+    errorMessage: httpRestricted
+      ? LIVE_ERROR_MESSAGES.stream_restricted
+      : authoritativeRes.message ||
+        'TikTok canlı yayın durumu şu anda doğrulanamadı (geçici erişim kısıtı).',
+    statusNote: httpRestricted
+      ? LIVE_ERROR_MESSAGES.stream_restricted
+      : authoritativeRes.message ||
+        'TikTok canlı yayın durumu şu anda doğrulanamadı (geçici erişim kısıtı).',
+  };
 }
 
 /**

@@ -7,6 +7,7 @@ import {
   Clock,
   Download,
   ExternalLink,
+  FileText,
   HardDrive,
   Play,
   Radio,
@@ -145,7 +146,7 @@ export function ProfileLibraryView({
   onClearAllData,
 }: ProfileLibraryViewProps) {
   const [tab, setTab] = useState<LibraryTab>(initialTab || 'favorites');
-  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [downloadingBackup, setDownloadingBackup] = useState<'zip' | 'txt' | null>(null);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
@@ -188,30 +189,43 @@ export function ProfileLibraryView({
     { id: 'settings', label: 'Tercihler' },
   ];
 
-  const handleDownloadBackupZip = async () => {
+  const handleDownloadBackup = async (format: 'zip' | 'txt') => {
     if (downloadingBackup) return;
-    setDownloadingBackup(true);
+    setDownloadingBackup(format);
+    const label = format === 'txt' ? 'TXT' : 'ZIP';
     try {
-      const res = await fetch(apiUrl('/api/backup/zip'), { cache: 'no-store' });
+      const res = await fetch(apiUrl(`/api/backup/${format}`), { cache: 'no-store' });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        onToast(err.error || 'ZIP yedeği indirilemedi.');
+        onToast(err.error || `Güncel ${label} indirilemedi.`);
         return;
       }
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const nameMatch = disposition.match(/filename="([^"]+)"/i);
+      const safeFileName = nameMatch?.[1]
+        ? nameMatch[1].replace(/[^a-zA-Z0-9._-]/g, '_')
+        : `loder-tiktok-bot-guncel.${format}`;
+      const fileCountHeader = res.headers.get('X-Backup-File-Count');
+      const fileCount = fileCountHeader && /^\d+$/.test(fileCountHeader) ? Number(fileCountHeader) : null;
+
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'loder-tiktok-bot-backup.zip';
+      a.download = safeFileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-      onToast('Proje ZIP yedeği indiriliyor.');
+      onToast(
+        fileCount
+          ? `Güncel proje ${label} indiriliyor (${fileCount} dosya).`
+          : `Güncel proje ${label} indiriliyor.`
+      );
     } catch {
-      onToast('ZIP yedeği indirilirken bağlantı hatası oluştu.');
+      onToast(`Güncel ${label} indirilirken bağlantı hatası oluştu.`);
     } finally {
-      setDownloadingBackup(false);
+      setDownloadingBackup(null);
     }
   };
 
@@ -235,12 +249,21 @@ export function ProfileLibraryView({
             <span>{downloadHistory.length} indirme</span>
             <button
               type="button"
-              onClick={() => void handleDownloadBackupZip()}
-              disabled={downloadingBackup}
+              onClick={() => void handleDownloadBackup('zip')}
+              disabled={downloadingBackup !== null}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#38BDF8]/40 bg-[#38BDF8]/12 px-3 py-1.5 text-xs font-semibold text-[#7DD3FC] hover:bg-[#38BDF8]/20 hover:text-white disabled:opacity-50 transition-colors"
             >
               <Download className="h-3.5 w-3.5" />
-              {downloadingBackup ? 'Hazırlanıyor…' : 'Proje Yedeği (.zip)'}
+              {downloadingBackup === 'zip' ? 'ZIP Hazırlanıyor…' : 'Güncel ZIP İndir'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDownloadBackup('txt')}
+              disabled={downloadingBackup !== null}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/12 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 hover:text-white disabled:opacity-50 transition-colors"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              {downloadingBackup === 'txt' ? 'TXT Hazırlanıyor…' : 'Güncel TXT İndir'}
             </button>
           </div>
         </div>

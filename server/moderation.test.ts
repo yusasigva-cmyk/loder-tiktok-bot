@@ -9,6 +9,12 @@ import {
   detectContentViolation,
   ModerationEngine,
 } from './moderationEngine.ts';
+import {
+  clearModerationLogs,
+  getModerationAggregateFromLogs,
+  listUserViolationHistory,
+  recordModerationLog,
+} from './moderationLogs.ts';
 
 function makeSettings(overrides: Partial<ModerationSettings> = {}): ModerationSettings {
   return {
@@ -20,6 +26,13 @@ function makeSettings(overrides: Partial<ModerationSettings> = {}): ModerationSe
     spamMaxIntervening: 1,
     muteDurationMinutes: 5,
     punishmentCooldownSec: 300,
+    escalationEnabled: false,
+    escalationWarnThreshold: 1,
+    escalationShortMuteThreshold: 2,
+    escalationShortMuteMinutes: 1,
+    escalationLongMuteThreshold: 3,
+    escalationLongMuteMinutes: 5,
+    escalationBlacklistThreshold: 5,
     profanityEnabled: true,
     linkAdEnabled: true,
     aiClassifierEnabled: false,
@@ -383,3 +396,481 @@ describe('detectContentViolation — Turkish Content Rules', () => {
     }
   });
 });
+
+describe('LODER AI Moderator — Faz 1 Integrity Fixes', () => {
+  it('keeps cooldown lookup and duplicate protection consistent across userId and uniqueId', async () => {
+    const calls: Array<{ uniqueId: string; durationMinutes: number }> = [];
+    const actions = new ModerationActionManager(makeSuccessExecutor(calls));
+    const engine = new ModerationEngine({
+      settingsProvider: () => makeSettings({ punishmentCooldownSec: 300 }),
+      actionManager: actions,
+      persistLogs: false,
+    });
+    engine.setRoomConnectionState('real.blex', true);
+    const base = Date.now();
+
+    const first = await engine.evaluateMessage({
+      roomHandle: 'real.blex',
+      roomId: 'room_100',
+      userId: 'uid_77',
+      uniqueId: 'eski_ad',
+      nickname: 'User 77',
+      messageId: 'c1',
+      text: 'https://bit.ly/spam1',
+      isHost: false,
+      isModerator: false,
+      timestampMs: base,
+    });
+    assert.equal(first.actionStatus, 'applied');
+    assert.equal(calls.length, 1);
+
+    // Lookup by uniqueId only (how older callers/UI query) must still find cooldown recorded under userId
+    assert.ok(engine.getCooldownUntil('real.blex', 'eski_ad'));
+    // Lookup by userId even after handle rename must also find cooldown
+    assert.ok(engine.getCooldownUntil('real.blex', 'yeni_ad', 'uid_77'));
+
+    // Duplicate violation by same userId under a renamed uniqueId must be blocked
+    const dupRenamed = await engine.evaluateMessage({
+      roomHandle: 'real.blex',
+      roomId: 'room_100',
+      userId: 'uid_77',
+      uniqueId: 'yeni_ad',
+      nickname: 'User 77',
+      messageId: 'c2',
+      text: 'https://bit.ly/spam2',
+      isHost: false,
+      isModerator: false,
+      timestampMs: base + 2000,
+    });
+    assert.equal(dupRenamed.actionStatus, 'skipped_duplicate');
+    assert.equal(calls.length, 1);
+
+    // resetRoom clears both spam buffer and action cooldowns + aliases
+    engine.resetRoom('real.blex');
+    assert.equal(engine.getCooldownUntil('real.blex', 'eski_ad'), null);
+    assert.equal(engine.getCooldownUntil('real.blex', 'yeni_ad', 'uid_77'), null);
+  });
+
+  it('fails closed (disconnected_safe) when room connection state has not been explicitly set', async () => {
+    const calls: Array<{ uniqueId: string; durationMinutes: number }> = [];
+    const engine = new ModerationEngine({
+      settingsProvider: () => makeSettings(),
+      actionManager: new ModerationActionManager(makeSuccessExecutor(calls)),
+      persistLogs: false,
+    });
+
+    const res = await engine.evaluateMessage({
+      roomHandle: 'bilinmeyen_oda',
+      uniqueId: 'spammer',
+      nickname: 'Spammer',
+      messageId: 'u_unk_1',
+      text: 'https://bit.ly/test',
+      isHost: false,
+      isModerator: false,
+    });
+    assert.equal(res.flagged, true);
+    assert.equal(res.actionStatus, 'disconnected_safe');
+    assert.equal(calls.length, 0);
+  });
+
+  it('aggregates more than 200 SQLite moderation logs accurately via GROUP BY and filters by roomId', () => {
+    const roomHandle = 'faz1_test_room_230';
+    clearModerationLogs(roomHandle);
+    try {
+      const baseMs = 1_710_000_000_000;
+      for (let i = 0; i < 230; i++) {
+        const isRoomA = i < 150;
+        recordModerationLog({
+          id: `faz1_log_${i}`,
+          handle: roomHandle,
+          roomId: isRoomA ? 'room_A' : 'room_B',
+          userId: i < 220 ? 'uid_heavy' : 'uid_other',
+          uniqueId: i < 220 ? 'heavy_user' : 'other_user',
+          nickname: i < 220 ? 'Heavy' : 'Other',
+          messageId: `faz1_msg_${i}`,
+          messageText: `test violation ${i}`,
+          normalizedText: `test violation ${i}`,
+          category: i % 2 === 0 ? 'spam' : 'profanity',
+          severity: 'medium',
+          reason: 'test',
+          confidence: 0.9,
+          repeatCount: i % 2 === 0 ? 3 : null,
+          targetAction: 'mute',
+          muteDurationMinutes: 5,
+          actionStatus: 'unsupported_no_api_permission',
+          actionDetail: 'Test log — API yetkisi yok',
+          officialApiSupported: false,
+          notifierSent: true,
+          detectedAt: new Date(baseMs + i * 1000).toISOString(),
+        });
+      }
+
+      const fullAgg = getModerationAggregateFromLogs(roomHandle);
+      assert.equal(fullAgg.totalViolations, 230);
+      assert.equal(fullAgg.byCategory.spam, 115);
+      assert.equal(fullAgg.byCategory.profanity, 115);
+      assert.equal(fullAgg.unsupportedCount, 230);
+
+      const roomBAgg = getModerationAggregateFromLogs(roomHandle, 'room_B');
+      assert.equal(roomBAgg.totalViolations, 80);
+
+      const fullHistory = listUserViolationHistory(roomHandle, 50, (h, u, uid) =>
+        uid === 'uid_heavy' ? `cd:${h}:${u}` : null
+      );
+      const heavy = fullHistory.find((u) => u.uniqueId === 'heavy_user');
+      assert.ok(heavy);
+      assert.equal(heavy.totalViolations, 220);
+      assert.equal(heavy.categories.spam, 110);
+      assert.equal(heavy.categories.profanity, 110);
+      assert.equal(heavy.activeCooldownUntil, `cd:${roomHandle}:heavy_user`);
+
+      const roomBHistory = listUserViolationHistory(roomHandle, 50, undefined, 'room_B');
+      const heavyRoomB = roomBHistory.find((u) => u.uniqueId === 'heavy_user');
+      assert.ok(heavyRoomB);
+      assert.equal(heavyRoomB.totalViolations, 70);
+    } finally {
+      clearModerationLogs(roomHandle);
+    }
+  });
+});
+
+describe('LODER AI Moderator — Faz 2 Multi-Violation, Escalation & Admin Auth', () => {
+  it('detects all violations in a single message, picks highest priority, logs separately, and counts as 1 incident', async () => {
+    const roomHandle = 'faz2_multi_room';
+    clearModerationLogs(roomHandle);
+    try {
+      const engine = new ModerationEngine({
+        settingsProvider: () =>
+          makeSettings({
+            escalationEnabled: true,
+            bannedWords: ['yasakkelime'],
+          }),
+        actionManager: new ModerationActionManager(makeNoApiExecutor()),
+        persistLogs: true,
+        publishEvents: false,
+      });
+      engine.setRoomConnectionState(roomHandle, true);
+
+      const res = await engine.evaluateMessage({
+        roomHandle,
+        roomId: 'room_multi',
+        userId: 'uid_m1',
+        uniqueId: 'multi_user',
+        nickname: 'Multi',
+        messageId: 'msg_multi_1',
+        text: 'yasakkelime amk bedava takipçi https://bit.ly/fake',
+        isHost: false,
+        isModerator: false,
+        timestampMs: 1_720_000_000_000,
+      });
+
+      assert.equal(res.flagged, true);
+      assert.equal(res.category, 'scam_link'); // highest priority among scam_link, blacklisted_word, profanity, advertising
+      assert.ok(res.allCategories.includes('scam_link'));
+      assert.ok(res.allCategories.includes('blacklisted_word'));
+      assert.ok(res.allCategories.includes('profanity'));
+      assert.ok(res.allCategories.includes('advertising'));
+      assert.equal(res.violationCount, 1); // 1 message = 1 incident
+      assert.equal(res.escalationStage, 'warn');
+      assert.equal(res.targetAction, 'warn');
+      assert.equal(res.actionStatus, 'alert_only');
+      assert.equal(1 + res.additionalLogEntries.length, res.allCategories.length);
+
+      const agg = getModerationAggregateFromLogs(roomHandle);
+      assert.equal(agg.totalViolations, res.allCategories.length);
+    } finally {
+      clearModerationLogs(roomHandle);
+    }
+  });
+
+  it('applies graduated escalation ladder honestly without fake mute or auto-blacklist', async () => {
+    const engine = new ModerationEngine({
+      settingsProvider: () =>
+        makeSettings({
+          escalationEnabled: true,
+          escalationWarnThreshold: 1,
+          escalationShortMuteThreshold: 2,
+          escalationShortMuteMinutes: 1,
+          escalationLongMuteThreshold: 3,
+          escalationLongMuteMinutes: 5,
+          escalationBlacklistThreshold: 5,
+          punishmentCooldownSec: 30,
+        }),
+      actionManager: new ModerationActionManager(makeNoApiExecutor()),
+      persistLogs: false,
+      publishEvents: false,
+    });
+    engine.setRoomConnectionState('esc_room', true);
+    const base = 1_720_000_100_000;
+
+    const sendBad = (idx: number, offsetSec: number) =>
+      engine.evaluateMessage({
+        roomHandle: 'esc_room',
+        uniqueId: 'repeat_offender',
+        nickname: 'Repeat',
+        messageId: `esc_${idx}`,
+        text: `https://bit.ly/spam${idx}`,
+        isHost: false,
+        isModerator: false,
+        timestampMs: base + offsetSec * 1000,
+      });
+
+    const v1 = await sendBad(1, 0);
+    assert.equal(v1.violationCount, 1);
+    assert.equal(v1.escalationStage, 'warn');
+    assert.equal(v1.targetAction, 'warn');
+    assert.equal(v1.actionStatus, 'alert_only');
+
+    const v2 = await sendBad(2, 40);
+    assert.equal(v2.violationCount, 2);
+    assert.equal(v2.escalationStage, 'mute_short');
+    assert.equal(v2.logEntry?.muteDurationMinutes, 1);
+    assert.equal(v2.actionStatus, 'unsupported_no_api_permission');
+
+    const v3 = await sendBad(3, 90);
+    assert.equal(v3.violationCount, 3);
+    assert.equal(v3.escalationStage, 'mute_long');
+    assert.equal(v3.logEntry?.muteDurationMinutes, 5);
+    assert.equal(v3.actionStatus, 'unsupported_no_api_permission');
+
+    const v4 = await sendBad(4, 150);
+    assert.equal(v4.violationCount, 4);
+    assert.equal(v4.escalationStage, 'mute_long');
+    assert.equal(v4.logEntry?.muteDurationMinutes, 5);
+
+    const v5 = await sendBad(5, 220);
+    assert.equal(v5.violationCount, 5);
+    assert.equal(v5.escalationStage, 'suggest_blacklist');
+    assert.equal(v5.targetAction, 'suggest_blacklist');
+    assert.equal(v5.actionStatus, 'alert_only');
+  });
+
+  it('protects mutating moderation routes with requireModerationAdmin', async () => {
+    const expressMod = await import('express');
+    const cookieParserMod = await import('cookie-parser');
+    const { requireModerationAdmin } = await import('./moderationAuth.ts');
+    const prevToken = process.env.MODERATION_ADMIN_TOKEN;
+    process.env.MODERATION_ADMIN_TOKEN = 'test_admin_secret_123456';
+
+    const app = expressMod.default();
+    app.use(cookieParserMod.default());
+    app.use(expressMod.default.json());
+    app.put('/api/moderation/settings', requireModerationAdmin, (_req, res) => res.json({ ok: true }));
+    app.post('/api/moderation/settings/reset', requireModerationAdmin, (_req, res) => res.json({ ok: true }));
+    app.delete('/api/moderation/logs', requireModerationAdmin, (_req, res) => res.json({ ok: true }));
+
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as import('node:net').AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const unauth = await fetch(`${baseUrl}/api/moderation/settings`, { method: 'PUT' });
+      assert.equal(unauth.status, 401);
+
+      const wrong = await fetch(`${baseUrl}/api/moderation/logs`, {
+        method: 'DELETE',
+        headers: { 'X-Moderation-Admin-Token': 'wrong_token_999999' },
+      });
+      assert.equal(wrong.status, 401);
+
+      const okBearer = await fetch(`${baseUrl}/api/moderation/settings`, {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer test_admin_secret_123456' },
+      });
+      assert.equal(okBearer.status, 200);
+
+      const okHeader = await fetch(`${baseUrl}/api/moderation/settings/reset`, {
+        method: 'POST',
+        headers: { 'X-Moderation-Admin-Token': 'test_admin_secret_123456' },
+      });
+      assert.equal(okHeader.status, 200);
+    } finally {
+      server.close();
+      if (prevToken === undefined) delete process.env.MODERATION_ADMIN_TOKEN;
+      else process.env.MODERATION_ADMIN_TOKEN = prevToken;
+    }
+  });
+
+  it('supports persistent HttpOnly cookie login, CSRF guard, token rotation, logout, and brute-force limit', async () => {
+    const expressMod = await import('express');
+    const cookieParserMod = await import('cookie-parser');
+    const {
+      adminTokenLoginHandler,
+      adminTokenLogoutHandler,
+      getModerationAdminAuthStatus,
+      MODERATION_ADMIN_COOKIE_NAME,
+      requireModerationAdmin,
+      resetModerationAuthRateLimitsForTests,
+    } = await import('./moderationAuth.ts');
+
+    const prevToken = process.env.MODERATION_ADMIN_TOKEN;
+    const prevSessionSecret = process.env.SESSION_SECRET;
+    resetModerationAuthRateLimitsForTests();
+    delete process.env.MODERATION_ADMIN_TOKEN;
+    delete process.env.SESSION_SECRET;
+
+    const app = expressMod.default();
+    app.use(cookieParserMod.default());
+    app.use(expressMod.default.json());
+    app.get('/api/moderation/auth-status', (req, res) =>
+      res.json({ adminAuth: getModerationAdminAuthStatus(req) })
+    );
+    app.post('/api/moderation/auth/login', adminTokenLoginHandler);
+    app.post('/api/moderation/auth/logout', adminTokenLogoutHandler);
+    app.put('/api/moderation/settings', requireModerationAdmin, (_req, res) => res.json({ ok: true }));
+
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as import('node:net').AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1) Unconfigured env returns 503
+      const unconfigured = await fetch(`${baseUrl}/api/moderation/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'any_long_token_123456' }),
+      });
+      assert.equal(unconfigured.status, 503);
+
+      // Configure strong token
+      const validToken = 'prod_mod_admin_secret_987654';
+      process.env.MODERATION_ADMIN_TOKEN = validToken;
+
+      // 2) Query-string token must NEVER authenticate
+      const queryAttempt = await fetch(`${baseUrl}/api/moderation/settings?token=${validToken}`, {
+        method: 'PUT',
+      });
+      assert.equal(queryAttempt.status, 401);
+
+      // 3) Empty and wrong token return explicit Turkish error
+      const emptyAttempt = await fetch(`${baseUrl}/api/moderation/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: '   ' }),
+      });
+      assert.equal(emptyAttempt.status, 400);
+
+      const wrongAttempt = await fetch(`${baseUrl}/api/moderation/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'wrong_admin_token_000000' }),
+      });
+      assert.equal(wrongAttempt.status, 401);
+      const wrongBody = (await wrongAttempt.json()) as { ok?: boolean; error?: string; adminAuth?: { authorized?: boolean } };
+      assert.equal(wrongBody.ok, false);
+      assert.equal(wrongBody.adminAuth?.authorized, false);
+      assert.ok(wrongBody.error && wrongBody.error.includes('hatalı'));
+
+      // 4) Valid login issues signed HttpOnly; Secure; SameSite=None; Partitioned cookie without echoing token
+      const loginRes = await fetch(`${baseUrl}/api/moderation/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'LODER' },
+        body: JSON.stringify({ token: validToken }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginText = await loginRes.text();
+      assert.equal(loginText.includes(validToken), false, 'Response body must never leak the raw token');
+      const setCookie = loginRes.headers.get('set-cookie') || '';
+      assert.ok(setCookie.startsWith(`${MODERATION_ADMIN_COOKIE_NAME}=`));
+      assert.ok(setCookie.includes('HttpOnly'));
+      assert.ok(setCookie.includes('Secure'));
+      assert.ok(setCookie.includes('SameSite=None'));
+      assert.ok(setCookie.includes('Partitioned'));
+      assert.equal(setCookie.includes(validToken), false, 'Cookie must never store the raw token');
+
+      const cookiePair = setCookie.split(';')[0];
+
+      // 5) Page refresh (auth-status with cookie only) stays authorized
+      const statusRes = await fetch(`${baseUrl}/api/moderation/auth-status`, {
+        headers: { Cookie: cookiePair },
+      });
+      const statusJson = (await statusRes.json()) as {
+        adminAuth: { authorized: boolean; method: string; cookieSession: boolean };
+      };
+      assert.equal(statusJson.adminAuth.authorized, true);
+      assert.equal(statusJson.adminAuth.method, 'admin_token');
+      assert.equal(statusJson.adminAuth.cookieSession, true);
+
+      // 6) Cookie mutation WITHOUT CSRF guard is rejected (403)
+      const noCsrf = await fetch(`${baseUrl}/api/moderation/settings`, {
+        method: 'PUT',
+        headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appModerators: ['mod_a'] }),
+      });
+      assert.equal(noCsrf.status, 403);
+
+      // 7) Cookie mutation WITH CSRF header succeeds (200)
+      const withCsrf = await fetch(`${baseUrl}/api/moderation/settings`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookiePair,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LODER',
+        },
+        body: JSON.stringify({ appModerators: ['mod_a'] }),
+      });
+      assert.equal(withCsrf.status, 200);
+
+      // 8) Tampered cookie is rejected (401)
+      const tampered = await fetch(`${baseUrl}/api/moderation/settings`, {
+        method: 'PUT',
+        headers: {
+          Cookie: `${cookiePair}tampered`,
+          'X-Requested-With': 'LODER',
+        },
+      });
+      assert.equal(tampered.status, 401);
+
+      // 9) Token rotation immediately invalidates old cookie (401)
+      process.env.MODERATION_ADMIN_TOKEN = 'rotated_new_admin_secret_111111';
+      const afterRotate = await fetch(`${baseUrl}/api/moderation/settings`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookiePair,
+          'X-Requested-With': 'LODER',
+        },
+      });
+      assert.equal(afterRotate.status, 401);
+
+      // 10) Logout clears cookie cleanly
+      const logoutRes = await fetch(`${baseUrl}/api/moderation/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookiePair,
+          'X-Requested-With': 'LODER',
+        },
+      });
+      assert.equal(logoutRes.status, 200);
+      const clearCookie = logoutRes.headers.get('set-cookie') || '';
+      assert.ok(clearCookie.includes('Max-Age=0'));
+
+      // 11) Brute-force rate limit triggers 429 after repeated failures
+      resetModerationAuthRateLimitsForTests();
+      let got429 = false;
+      for (let i = 0; i < 10; i++) {
+        const res = await fetch(`${baseUrl}/api/moderation/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: `bad_guess_${i}_padding_1234` }),
+        });
+        if (res.status === 429) {
+          got429 = true;
+          break;
+        }
+      }
+      assert.equal(got429, true, 'Expected 429 rate limit after repeated wrong token attempts');
+    } finally {
+      resetModerationAuthRateLimitsForTests();
+      server.close();
+      if (prevToken === undefined) delete process.env.MODERATION_ADMIN_TOKEN;
+      else process.env.MODERATION_ADMIN_TOKEN = prevToken;
+      if (prevSessionSecret === undefined) delete process.env.SESSION_SECRET;
+      else process.env.SESSION_SECRET = prevSessionSecret;
+    }
+  });
+});
+

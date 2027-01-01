@@ -1,8 +1,6 @@
 import type { Request, Response } from 'express';
 import {
   ControlEvent,
-  IsLiveRouteConfig,
-  RoomIdRouteConfig,
   TikTokLiveConnection,
   WebcastEvent,
 } from 'tiktok-live-connector';
@@ -21,11 +19,17 @@ import {
   applyLinkMicBattlePunishFinish,
 } from './livePk.ts';
 import { sharedModerationEngine } from './moderationEngine.ts';
+import { getModerationAdminAuthStatus, hasValidCsrfGuard } from './moderationAuth.ts';
 import { buildThumbnailProxyUrl, isAllowedThumbnailUrl } from './tiktok.ts';
+import {
+  clearCachedRoomId,
+  fetchAuthoritativeTikTokRoom,
+  isValidRoomId,
+  syncEulerRouteConfig,
+} from './tiktokLiveResolver.ts';
 import { sanitizeHandle } from './users.ts';
 
-IsLiveRouteConfig.skipFetchRoomIdFromEulerRoute = true;
-RoomIdRouteConfig.skipFetchRoomIdFromEulerRoute = true;
+syncEulerRouteConfig();
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -37,6 +41,38 @@ const MAX_RECENT_MESSAGES = 50;
 const MAX_RECENT_SPAM_ALERTS = 20;
 const RETRY_DELAYS_MS = [5000, 10_000, 20_000, 30_000, 60_000];
 const RATE_LIMIT_BACKOFF_MS = 60_000;
+const SEND_DUPLICATE_WINDOW_MS = 3000;
+
+export interface LiveChatSendCapability {
+  officialChatSendSupported: false;
+  chatSendSupported: boolean;
+  chatSendMode: 'none' | 'unofficial_euler_session';
+  chatSendReason: string;
+}
+
+export function getLiveChatSendCapability(): LiveChatSendCapability {
+  const apiKey = process.env.EULERSTREAM_API_KEY?.trim() || '';
+  const sessionId = process.env.TIKTOK_SESSION_ID?.trim() || '';
+  const ttTargetIdc = process.env.TIKTOK_TT_TARGET_IDC?.trim() || '';
+
+  if (apiKey && sessionId && ttTargetIdc) {
+    return {
+      officialChatSendSupported: false,
+      chatSendSupported: true,
+      chatSendMode: 'unofficial_euler_session',
+      chatSendReason:
+        'Resmî TikTok Login Kit API sohbet gönderimini desteklemez; sunucudaki EulerStream + oturum paketi ile yönetici yetkili gönderim aktiftir.',
+    };
+  }
+
+  return {
+    officialChatSendSupported: false,
+    chatSendSupported: false,
+    chatSendMode: 'none',
+    chatSendReason:
+      'TikTok resmî Login Kit API’si canlı sohbete mesaj gönderme yetkisi vermez. Gerçek gönderim için sunucuda EULERSTREAM_API_KEY, TIKTOK_SESSION_ID ve TIKTOK_TT_TARGET_IDC tanımlı değildir.',
+  };
+}
 
 export function getTargetLiveChatHandle(): string {
   const raw = (process.env.LIVE_CHAT_TARGET_HANDLE || 'real.blex').trim();
@@ -55,36 +91,10 @@ function toSafeNum(val: unknown): number | null {
   return null;
 }
 
-async function probeLiveViaConnector(handle: string): Promise<{ isLive: boolean; roomId: string | null }> {
-  try {
-    const apiKey = process.env.EULERSTREAM_API_KEY?.trim() || undefined;
-    const probe = new TikTokLiveConnection(handle, {
-      enableExtendedGiftInfo: false,
-      ...(apiKey ? { apiKey } : {}),
-    });
-    const isLive = await probe.fetchIsLive();
-    if (!isLive) {
-      return { isLive: false, roomId: null };
-    }
-    let roomId: string | null = null;
-    try {
-      const fetchedId = await probe.fetchRoomId();
-      if (fetchedId && String(fetchedId) !== '0') {
-        roomId = String(fetchedId);
-      }
-    } catch {
-      // Optional roomId fetch fallback
-    }
-    return { isLive: true, roomId };
-  } catch {
-    return { isLive: false, roomId: null };
-  }
-}
-
 /**
- * Reads authoritative public room & chat-enabled metadata from TikTok's /@handle/live page,
- * falling back to tiktok-live-connector's live-room check when TikTok serves a stripped HTML shell.
- * Strictly zero reverse-engineering bypasses or fake messages.
+ * Reads authoritative public room & chat-enabled metadata via the shared
+ * AppLinks/profile roomId resolver + Webcast `fetchRoomInfo(roomId)`.
+ * Never masks network/403 verification errors as offline, and never fabricates messages.
  */
 export async function fetchLiveRoomChatMeta(rawHandle: string): Promise<RawRoomChatState> {
   const handle = sanitizeHandle(rawHandle);
@@ -98,98 +108,56 @@ export async function fetchLiveRoomChatMeta(rawHandle: string): Promise<RawRoomC
     showLiveChat: null,
     viewerCount: null,
     officialUrl,
-    source: 'metadata_only',
+    source: 'tiktok_live_connector',
   };
 
   if (!handle) return { meta: fallbackMeta, found: false };
 
-  let meta: LiveChatRoomMeta = fallbackMeta;
-  let found = false;
-  let hadHttpError = false;
+  const res = await fetchAuthoritativeTikTokRoom(handle);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
+  if (res.kind === 'error') {
+    return {
+      meta: fallbackMeta,
+      found: false,
+      error: true,
+    };
+  }
 
-  try {
-    const res = await fetch(officialUrl, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  const d = res.data;
+  const cleanHandle = (d?.owner?.display_id || handle).replace(/^@/, '');
+  const roomId = isValidRoomId(res.roomId) ? res.roomId : null;
+  const chatEnabled =
+    typeof d?.room_auth?.Chat === 'boolean' ? d.room_auth.Chat : null;
+
+  if (res.kind === 'live') {
+    return {
+      found: true,
+      meta: {
+        handle: cleanHandle,
+        roomId,
+        isLive: true,
+        enableChat: chatEnabled,
+        showLiveChat: chatEnabled,
+        viewerCount: toSafeNum(res.data.user_count),
+        officialUrl: `https://www.tiktok.com/@${cleanHandle}/live`,
+        source: 'tiktok_live_connector',
       },
-    });
-
-    if (!res.ok) {
-      hadHttpError = true;
-    } else {
-      const html = await res.text();
-      const match = html.match(/<script id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/);
-      if (match) {
-        const sigi = JSON.parse(match[1]) as {
-          LiveRoom?: {
-            liveRoomUserInfo?: {
-              user?: { uniqueId?: string; roomId?: string };
-              liveRoom?: { status?: number; liveRoomStats?: { userCount?: number } };
-            };
-          };
-          CurrentRoom?: {
-            roomId?: string;
-            showLiveChat?: boolean;
-            enableChat?: boolean;
-          };
-        };
-
-        const info = sigi.LiveRoom?.liveRoomUserInfo;
-        const currentRoom = sigi.CurrentRoom;
-        const cleanHandle = (info?.user?.uniqueId || handle).replace(/^@/, '');
-        const statusCode = info?.liveRoom?.status;
-        const isLive = statusCode === 2;
-        const rawRoomId = info?.user?.roomId || currentRoom?.roomId || null;
-        const roomId = rawRoomId && String(rawRoomId) !== '0' ? String(rawRoomId) : null;
-
-        found = Boolean(info);
-        meta = {
-          handle: cleanHandle,
-          roomId,
-          isLive,
-          enableChat:
-            typeof currentRoom?.enableChat === 'boolean' ? currentRoom.enableChat : null,
-          showLiveChat:
-            typeof currentRoom?.showLiveChat === 'boolean' ? currentRoom.showLiveChat : null,
-          viewerCount: isLive ? toSafeNum(info?.liveRoom?.liveRoomStats?.userCount) : null,
-          officialUrl: `https://www.tiktok.com/@${cleanHandle}/live`,
-          source: 'metadata_only',
-        };
-      }
-    }
-  } catch {
-    hadHttpError = true;
-  } finally {
-    clearTimeout(timer);
+    };
   }
 
-  // Always double-check via tiktok-live-connector's public room check if HTML didn't confirm live
-  if (!meta.isLive) {
-    const probed = await probeLiveViaConnector(handle);
-    if (probed.isLive) {
-      return {
-        found: true,
-        meta: {
-          ...meta,
-          isLive: true,
-          roomId: probed.roomId || meta.roomId,
-          source: 'tiktok_live_connector',
-        },
-      };
-    }
-    if (hadHttpError && !found) {
-      return { meta, found: false, error: true };
-    }
-  }
-
-  return { meta, found };
+  return {
+    found: true,
+    meta: {
+      handle: cleanHandle,
+      roomId,
+      isLive: false,
+      enableChat: chatEnabled,
+      showLiveChat: chatEnabled,
+      viewerCount: null,
+      officialUrl: `https://www.tiktok.com/@${cleanHandle}/live`,
+      source: 'tiktok_live_connector',
+    },
+  };
 }
 
 /**
@@ -368,7 +336,10 @@ function mapConnectorGiftPayload(raw: unknown, hostHandle: string): LiveChatMess
   };
 }
 
-function normalizeProviderMessage(raw: unknown, hostHandle: string): LiveChatMessage | null {
+function normalizeProviderMessage(
+  raw: unknown,
+  hostHandle: string
+): { msg: LiveChatMessage; userId: string | null } | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const text = typeof obj.text === 'string'
@@ -385,6 +356,11 @@ function normalizeProviderMessage(raw: unknown, hostHandle: string): LiveChatMes
 
   if (type === 'chat' && (!text || !uniqueId)) return null;
 
+  const userId =
+    (typeof obj.userId === 'string' && obj.userId.trim()) ||
+    (typeof obj.userId === 'number' && Number.isFinite(obj.userId) ? String(obj.userId) : null) ||
+    null;
+
   const rawAvatar = typeof obj.avatarUrl === 'string' ? obj.avatarUrl : null;
   const safeAvatar = rawAvatar && isAllowedThumbnailUrl(rawAvatar) ? rawAvatar : null;
   const id =
@@ -393,23 +369,26 @@ function normalizeProviderMessage(raw: unknown, hostHandle: string): LiveChatMes
       : `${Date.now()}-${uniqueId}-${text.slice(0, 12)}`;
 
   return {
-    id,
-    type,
-    uniqueId: uniqueId || hostHandle,
-    nickname: (typeof obj.nickname === 'string' && obj.nickname.trim()
-      ? obj.nickname.trim()
-      : uniqueId || hostHandle
-    ).slice(0, 80),
-    avatarProxyUrl: buildThumbnailProxyUrl(safeAvatar),
-    text: text.slice(0, 500),
-    isModerator: Boolean(obj.isModerator),
-    isHost: Boolean(obj.isHost || (uniqueId && uniqueId.toLowerCase() === hostHandle.toLowerCase())),
-    giftName: typeof obj.giftName === 'string' ? obj.giftName.slice(0, 80) : null,
-    giftCount: typeof obj.giftCount === 'number' && Number.isFinite(obj.giftCount) ? obj.giftCount : null,
-    timestamp:
-      typeof obj.timestamp === 'string' && obj.timestamp
-        ? obj.timestamp
-        : new Date().toISOString(),
+    userId,
+    msg: {
+      id,
+      type,
+      uniqueId: uniqueId || hostHandle,
+      nickname: (typeof obj.nickname === 'string' && obj.nickname.trim()
+        ? obj.nickname.trim()
+        : uniqueId || hostHandle
+      ).slice(0, 80),
+      avatarProxyUrl: buildThumbnailProxyUrl(safeAvatar),
+      text: text.slice(0, 500),
+      isModerator: Boolean(obj.isModerator),
+      isHost: Boolean(obj.isHost || (uniqueId && uniqueId.toLowerCase() === hostHandle.toLowerCase())),
+      giftName: typeof obj.giftName === 'string' ? obj.giftName.slice(0, 80) : null,
+      giftCount: typeof obj.giftCount === 'number' && Number.isFinite(obj.giftCount) ? obj.giftCount : null,
+      timestamp:
+        typeof obj.timestamp === 'string' && obj.timestamp
+          ? obj.timestamp
+          : new Date().toISOString(),
+    },
   };
 }
 
@@ -551,8 +530,62 @@ class LiveRoomChatSession {
       retryAttempt: this.retryAttempt,
       retryInSec,
       usingFreeCommunitySigner: !process.env.EULERSTREAM_API_KEY?.trim(),
+      ...getLiveChatSendCapability(),
       source: 'tiktok_live_connector',
     };
+  }
+
+  private lastSentText = '';
+  private lastSentAtMs = 0;
+
+  public async sendChatMessage(
+    text: string
+  ): Promise<
+    | { ok: true; roomId: string | null }
+    | { ok: false; status: number; error: string }
+  > {
+    if (this.disposed || !this.connected || !this.connection) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Canlı sohbet bağlantısı aktif değil. Bağlantı kurulduktan sonra tekrar deneyin.',
+      };
+    }
+
+    const now = Date.now();
+    const normalized = text.trim().toLocaleLowerCase('tr-TR');
+    if (
+      normalized &&
+      this.lastSentText === normalized &&
+      now - this.lastSentAtMs < SEND_DUPLICATE_WINDOW_MS
+    ) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Aynı mesajı çok hızlı tekrar gönderemezsiniz (3 sn bekleyin).',
+      };
+    }
+
+    try {
+      const roomId = this.currentRoomId || this.latestMeta.roomId || undefined;
+      await this.connection.sendMessage(text.trim(), roomId);
+      this.lastSentText = normalized;
+      this.lastSentAtMs = Date.now();
+      return { ok: true, roomId: roomId ?? null };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || 'Mesaj gönderilemedi');
+      if (/rate|429|limit/i.test(msg)) {
+        return { ok: false, status: 429, error: 'TikTok gönderim hız limitine ulaşıldı. Biraz bekleyip tekrar deneyin.' };
+      }
+      if (/auth|401|403|session|login/i.test(msg)) {
+        return { ok: false, status: 403, error: 'TikTok oturum anahtarı geçersiz veya gönderim yetkisi reddedildi.' };
+      }
+      return {
+        ok: false,
+        status: 502,
+        error: `Mesaj TikTok sohbetine iletilemedi: ${msg.slice(0, 140)}`,
+      };
+    }
   }
 
   public dispose(): void {
@@ -622,31 +655,40 @@ class LiveRoomChatSession {
       if (this.disposed) return;
 
       this.lastCheckedAt = new Date().toISOString();
-      this.latestMeta = {
-        ...roomState.meta,
-        viewerCount: roomState.meta.viewerCount ?? this.latestMeta.viewerCount,
-        likeCount: this.latestMeta.likeCount ?? null,
-        pkActive: Boolean(this.currentPk?.active),
-        connectorActive: this.connected,
-        source: 'tiktok_live_connector',
-      };
-      this.broadcast('chat_meta', this.latestMeta);
-
       if (roomState.error) {
         if (!this.connected) {
+          this.latestMeta = {
+            ...this.latestMeta,
+            connectorActive: false,
+            source: 'tiktok_live_connector',
+          };
+          this.broadcast('chat_meta', this.latestMeta);
           this.setStatus(
             'error',
-            'TikTok canlı yayın durumu şu anda okunamıyor. 5 saniye sonra tekrar denenecek.',
+            'TikTok canlı yayın durumu şu anda doğrulanamıyor (geçici erişim kısıtı veya ağ hatası). 5 saniye sonra tekrar denenecek.',
             'network_error'
           );
         }
         return;
       }
 
+      this.latestMeta = {
+        ...roomState.meta,
+        viewerCount: roomState.meta.isLive
+          ? roomState.meta.viewerCount ?? this.latestMeta.viewerCount
+          : null,
+        likeCount: roomState.meta.isLive ? this.latestMeta.likeCount ?? null : null,
+        pkActive: roomState.meta.isLive ? Boolean(this.currentPk?.active) : false,
+        connectorActive: this.connected,
+        source: 'tiktok_live_connector',
+      };
+      this.broadcast('chat_meta', this.latestMeta);
+
       if (!roomState.meta.isLive) {
         const wasActive = this.connected || this.connecting || Boolean(this.connection);
         if (wasActive) {
           await this.disconnectConnector();
+          sharedModerationEngine.resetRoom(this.handle);
           sharedModerationEngine.setRoomConnectionState(this.handle, false);
           this.resetRoomBuffers();
           this.retryAttempt = 0;
@@ -674,7 +716,7 @@ class LiveRoomChatSession {
         return;
       }
 
-      // If roomId changed (streamer restarted a new broadcast), cleanly reconnect
+      // If roomId changed (streamer restarted a new broadcast), cleanly reconnect and reset moderation state
       if (
         this.connected &&
         roomState.meta.roomId &&
@@ -682,6 +724,7 @@ class LiveRoomChatSession {
         roomState.meta.roomId !== this.currentRoomId
       ) {
         await this.disconnectConnector();
+        sharedModerationEngine.resetRoom(this.handle);
         sharedModerationEngine.setRoomConnectionState(this.handle, false);
         this.resetRoomBuffers();
       }
@@ -759,11 +802,30 @@ class LiveRoomChatSession {
         : `@${this.handle} gerçek zamanlı sohbet bağlantısı kuruluyor…`
     );
 
-    const apiKey = process.env.EULERSTREAM_API_KEY?.trim() || undefined;
-    const conn = new TikTokLiveConnection(this.handle, {
-      enableExtendedGiftInfo: false,
-      ...(apiKey ? { apiKey } : {}),
-    });
+    const apiKey = process.env.EULERSTREAM_API_KEY?.trim() || '';
+    const sessionId = process.env.TIKTOK_SESSION_ID?.trim() || '';
+    const ttTargetIdc = process.env.TIKTOK_TT_TARGET_IDC?.trim() || '';
+    const hasSendBundle = Boolean(apiKey && sessionId && ttTargetIdc);
+
+    const conn = hasSendBundle
+      ? new TikTokLiveConnection(this.handle, {
+          enableExtendedGiftInfo: false,
+          apiKey,
+          authenticateWs: true,
+          session: {
+            cookie: {
+              type: 'cookie',
+              value: {
+                sessionId,
+                ttTargetIdc,
+              },
+            },
+          },
+        })
+      : new TikTokLiveConnection(this.handle, {
+          enableExtendedGiftInfo: false,
+          ...(apiKey ? { apiKey } : {}),
+        });
     this.connection = conn;
 
     const isStale = () => this.disposed || this.connection !== conn;
@@ -851,10 +913,13 @@ class LiveRoomChatSession {
             msg.moderationActionStatus = modRes.actionStatus;
             msg.moderationReason = modRes.reason;
 
-            this.totalModerationEvents += 1;
-            this.recentModerationEvents.push(modRes.logEntry);
-            if (this.recentModerationEvents.length > MAX_RECENT_SPAM_ALERTS) {
-              this.recentModerationEvents.shift();
+            const allEntries = [modRes.logEntry, ...modRes.additionalLogEntries];
+            for (const entry of allEntries) {
+              this.totalModerationEvents += 1;
+              this.recentModerationEvents.push(entry);
+              if (this.recentModerationEvents.length > MAX_RECENT_SPAM_ALERTS) {
+                this.recentModerationEvents.shift();
+              }
             }
 
             if (modRes.spamViolation) {
@@ -868,7 +933,9 @@ class LiveRoomChatSession {
               this.broadcast('spam_alert', modRes.spamViolation);
             }
 
-            this.broadcast('moderation_event', modRes.logEntry);
+            for (const entry of allEntries) {
+              this.broadcast('moderation_event', entry);
+            }
           }
 
           this.totalMessages += 1;
@@ -894,6 +961,10 @@ class LiveRoomChatSession {
       const giftMsg = mapConnectorGiftPayload(data, this.handle);
       if (!giftMsg || this.seenMsgIds.has(giftMsg.id)) return;
       this.seenMsgIds.add(giftMsg.id);
+      if (this.seenMsgIds.size > MAX_RECENT_MESSAGES * 4) {
+        const oldest = this.seenMsgIds.values().next().value;
+        if (oldest) this.seenMsgIds.delete(oldest);
+      }
       this.recentMessages.push(giftMsg);
       if (this.recentMessages.length > MAX_RECENT_MESSAGES) {
         this.recentMessages.shift();
@@ -959,10 +1030,19 @@ class LiveRoomChatSession {
 
     conn.on(WebcastEvent.STREAM_END, () => {
       if (isStale()) return;
+      clearCachedRoomId(this.handle);
       void this.disconnectConnector().then(() => {
+        sharedModerationEngine.resetRoom(this.handle);
         sharedModerationEngine.setRoomConnectionState(this.handle, false);
         this.resetRoomBuffers();
-        this.latestMeta = { ...this.latestMeta, isLive: false, connectorActive: false };
+        this.latestMeta = {
+          ...this.latestMeta,
+          isLive: false,
+          viewerCount: null,
+          likeCount: null,
+          pkActive: false,
+          connectorActive: false,
+        };
         this.broadcast('chat_meta', this.latestMeta);
         this.setStatus(
           'ended',
@@ -984,7 +1064,17 @@ class LiveRoomChatSession {
       await this.disconnectConnector();
       const isOffline = /offline|isn't online|UserOfflineError/i.test(msg);
       if (isOffline) {
-        this.latestMeta = { ...this.latestMeta, isLive: false, connectorActive: false };
+        clearCachedRoomId(this.handle);
+        this.resetRoomBuffers();
+        this.latestMeta = {
+          ...this.latestMeta,
+          isLive: false,
+          viewerCount: null,
+          likeCount: null,
+          pkActive: false,
+          connectorActive: false,
+        };
+        this.broadcast('chat_meta', this.latestMeta);
         this.setStatus(
           'ended',
           'Yayıncı şu anda çevrimdışı. Yayın açıldığında otomatik bağlanacak.',
@@ -1048,8 +1138,106 @@ export function getLiveChatConnectorStatus(rawHandle: string) {
     retryAttempt: 0,
     retryInSec: 0,
     usingFreeCommunitySigner: !process.env.EULERSTREAM_API_KEY?.trim(),
+    ...getLiveChatSendCapability(),
     source: 'tiktok_live_connector',
   };
+}
+
+/**
+ * Honest chat-send endpoint.
+ * Official TikTok Login Kit OAuth does not provide live chat write permissions.
+ * Uses tiktok-live-connector's documented `sendMessage()` ONLY when all required
+ * server-side credentials (EULERSTREAM_API_KEY + TIKTOK_SESSION_ID + TIKTOK_TT_TARGET_IDC)
+ * are configured AND the caller passes admin/OAuth verification.
+ * Otherwise rejects honestly with HTTP 403 and never fakes a sent message.
+ */
+export async function handleLiveChatSend(req: Request, res: Response): Promise<void> {
+  const handle = sanitizeHandle(String(req.params.handle || ''));
+  if (!handle) {
+    res.status(400).json({ ok: false, supported: false, error: 'Geçersiz TikTok kullanıcı adı.' });
+    return;
+  }
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!text) {
+    res.status(400).json({ ok: false, supported: false, error: 'Mesaj metni boş olamaz.' });
+    return;
+  }
+  if (text.length > 200) {
+    res.status(400).json({
+      ok: false,
+      supported: false,
+      error: 'Mesaj en fazla 200 karakter olabilir.',
+    });
+    return;
+  }
+
+  const cap = getLiveChatSendCapability();
+  if (!cap.chatSendSupported) {
+    res.status(403).json({
+      ok: false,
+      supported: false,
+      officialSupported: false,
+      mode: cap.chatSendMode,
+      error: cap.chatSendReason,
+      officialUrl: `https://www.tiktok.com/@${encodeURIComponent(handle)}/live`,
+    });
+    return;
+  }
+
+  const auth = getModerationAdminAuthStatus(req);
+  if (!auth.authorized) {
+    res.status(401).json({
+      ok: false,
+      supported: true,
+      officialSupported: false,
+      mode: cap.chatSendMode,
+      error: 'Mesaj göndermek için yönetici anahtarı veya yetkili TikTok OAuth oturumu gereklidir.',
+    });
+    return;
+  }
+  if (auth.cookieSession && !hasValidCsrfGuard(req)) {
+    res.status(403).json({
+      ok: false,
+      supported: true,
+      officialSupported: false,
+      mode: cap.chatSendMode,
+      error: 'İstek güvenlik doğrulamasından geçemedi. Lütfen uygulamadan tekrar deneyin.',
+    });
+    return;
+  }
+
+  const session = roomSessions.get(handle);
+  if (!session) {
+    res.status(409).json({
+      ok: false,
+      supported: true,
+      officialSupported: false,
+      mode: cap.chatSendMode,
+      error: 'Aktif canlı sohbet bağlantısı bulunamadı. Önce sohbet bağlantısını açın.',
+    });
+    return;
+  }
+
+  const result = await session.sendChatMessage(text);
+  if (!result.ok) {
+    res.status(result.status).json({
+      ok: false,
+      supported: true,
+      officialSupported: false,
+      mode: cap.chatSendMode,
+      error: result.error,
+    });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    supported: true,
+    officialSupported: false,
+    mode: cap.chatSendMode,
+    roomId: result.roomId,
+    note: 'Mesaj TikTok sunucusuna iletildi; doğrulandığında gerçek sohbet akışında görünecektir.',
+  });
 }
 
 /**
@@ -1100,11 +1288,15 @@ async function streamFromExternalProvider(
   let statusPollTimer: NodeJS.Timeout | null = null;
   const providerAbort = new AbortController();
 
+  let moderationHandle = handle;
   const cleanup = () => {
+    if (closed) return;
     closed = true;
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (statusPollTimer) clearInterval(statusPollTimer);
     providerAbort.abort();
+    sharedModerationEngine.resetRoom(moderationHandle);
+    sharedModerationEngine.setRoomConnectionState(moderationHandle, false);
     if (!res.writableEnded) res.end();
   };
 
@@ -1166,6 +1358,8 @@ async function streamFromExternalProvider(
       return;
     }
 
+    moderationHandle = roomState.meta.handle;
+    sharedModerationEngine.setRoomConnectionState(moderationHandle, true);
     emitStatus('connected', 'Gerçek zamanlı canlı sohbet bağlandı.', null, roomState.meta.officialUrl);
 
     heartbeatTimer = setInterval(() => {
@@ -1202,12 +1396,14 @@ async function streamFromExternalProvider(
         if (!jsonStr) continue;
         try {
           const parsed = JSON.parse(jsonStr);
-          const normalized = normalizeProviderMessage(parsed, roomState.meta.handle);
-          if (normalized) {
+          const normalizedPair = normalizeProviderMessage(parsed, roomState.meta.handle);
+          if (normalizedPair) {
+            const { msg: normalized, userId } = normalizedPair;
             if (normalized.type === 'chat') {
               const modRes = await sharedModerationEngine.evaluateMessage({
                 roomHandle: roomState.meta.handle,
                 roomId: roomState.meta.roomId,
+                userId,
                 uniqueId: normalized.uniqueId,
                 nickname: normalized.nickname,
                 messageId: normalized.id,
@@ -1226,7 +1422,9 @@ async function streamFromExternalProvider(
                   normalized.spamReason = modRes.reason;
                   sendSseEvent(res, 'spam_alert', modRes.spamViolation);
                 }
-                sendSseEvent(res, 'moderation_event', modRes.logEntry);
+                for (const entry of [modRes.logEntry, ...modRes.additionalLogEntries]) {
+                  sendSseEvent(res, 'moderation_event', entry);
+                }
               }
             }
             sendSseEvent(res, 'message', normalized);

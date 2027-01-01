@@ -31,10 +31,18 @@ export function createDefaultModerationSettings(): ModerationSettings {
     autoPunishEnabled: true,
     muteDurationMinutes: 5,
     punishmentCooldownSec: 300,
+    escalationEnabled: true,
+    escalationWarnThreshold: 1,
+    escalationShortMuteThreshold: 2,
+    escalationShortMuteMinutes: 1,
+    escalationLongMuteThreshold: 3,
+    escalationLongMuteMinutes: 5,
+    escalationBlacklistThreshold: 5,
     aiClassifierEnabled: false,
     bannedWords: [],
     whitelistUsers: [],
     blacklistUsers: [],
+    appModerators: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -96,6 +104,44 @@ function sanitizeSettings(raw: Partial<ModerationSettings>, base: ModerationSett
     autoPunishEnabled: typeof raw.autoPunishEnabled === 'boolean' ? raw.autoPunishEnabled : base.autoPunishEnabled,
     muteDurationMinutes: clampInt(raw.muteDurationMinutes, base.muteDurationMinutes, 1, 60),
     punishmentCooldownSec: clampInt(raw.punishmentCooldownSec, base.punishmentCooldownSec, 30, 3600),
+    escalationEnabled:
+      typeof raw.escalationEnabled === 'boolean' ? raw.escalationEnabled : base.escalationEnabled,
+    escalationWarnThreshold: clampInt(
+      raw.escalationWarnThreshold,
+      base.escalationWarnThreshold,
+      1,
+      10
+    ),
+    escalationShortMuteThreshold: clampInt(
+      raw.escalationShortMuteThreshold,
+      base.escalationShortMuteThreshold,
+      1,
+      20
+    ),
+    escalationShortMuteMinutes: clampInt(
+      raw.escalationShortMuteMinutes,
+      base.escalationShortMuteMinutes,
+      1,
+      60
+    ),
+    escalationLongMuteThreshold: clampInt(
+      raw.escalationLongMuteThreshold,
+      base.escalationLongMuteThreshold,
+      1,
+      30
+    ),
+    escalationLongMuteMinutes: clampInt(
+      raw.escalationLongMuteMinutes,
+      base.escalationLongMuteMinutes,
+      1,
+      60
+    ),
+    escalationBlacklistThreshold: clampInt(
+      raw.escalationBlacklistThreshold,
+      base.escalationBlacklistThreshold,
+      2,
+      50
+    ),
     aiClassifierEnabled:
       typeof raw.aiClassifierEnabled === 'boolean' ? raw.aiClassifierEnabled : base.aiClassifierEnabled,
     bannedWords: raw.bannedWords !== undefined ? normalizeWordList(raw.bannedWords) : base.bannedWords,
@@ -103,6 +149,10 @@ function sanitizeSettings(raw: Partial<ModerationSettings>, base: ModerationSett
       raw.whitelistUsers !== undefined ? normalizeHandleList(raw.whitelistUsers) : base.whitelistUsers,
     blacklistUsers:
       raw.blacklistUsers !== undefined ? normalizeHandleList(raw.blacklistUsers) : base.blacklistUsers,
+    appModerators:
+      raw.appModerators !== undefined
+        ? normalizeHandleList(raw.appModerators)
+        : base.appModerators ?? [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -112,10 +162,12 @@ let dbAttempted = false;
 let cachedSettings: ModerationSettings | null = null;
 let whitelistSet = new Set<string>();
 let blacklistSet = new Set<string>();
+let appModeratorSet = new Set<string>();
 
 function rebuildLookupSets(s: ModerationSettings): void {
   whitelistSet = new Set(s.whitelistUsers.map(normalizeModerationHandle).filter(Boolean));
   blacklistSet = new Set(s.blacklistUsers.map(normalizeModerationHandle).filter(Boolean));
+  appModeratorSet = new Set((s.appModerators ?? []).map(normalizeModerationHandle).filter(Boolean));
 }
 
 function ensureSettingsDb(): SqliteDatabase | null {
@@ -150,6 +202,7 @@ function cloneSettings(s: ModerationSettings): ModerationSettings {
     bannedWords: [...s.bannedWords],
     whitelistUsers: [...s.whitelistUsers],
     blacklistUsers: [...s.blacklistUsers],
+    appModerators: [...(s.appModerators ?? [])],
   };
 }
 
@@ -221,4 +274,10 @@ export function isUserBlacklisted(uniqueId: string): boolean {
   if (!cachedSettings) getModerationSettings();
   const clean = normalizeModerationHandle(uniqueId);
   return Boolean(clean && blacklistSet.has(clean));
+}
+
+export function isAppModerator(uniqueId: string): boolean {
+  if (!cachedSettings) getModerationSettings();
+  const clean = normalizeModerationHandle(uniqueId);
+  return Boolean(clean && appModeratorSet.has(clean));
 }

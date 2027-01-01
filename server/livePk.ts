@@ -199,7 +199,7 @@ export function applyLinkMicBattle(
     }
   }
 
-  // 2. 1v1 scores from `armies` wrapper array
+  // 2. 1v1 scores from `armies` (supports both wrapper array and plain object map)
   if (Array.isArray(raw.armies)) {
     for (const entry of raw.armies) {
       if (!isObject(entry)) continue;
@@ -210,6 +210,15 @@ export function applyLinkMicBattle(
         upsertParticipant(map, uid, {
           score: score ?? undefined,
         });
+      }
+    }
+  } else if (isObject(raw.armies)) {
+    for (const [keyUid, armiesVal] of Object.entries(raw.armies)) {
+      if (!isObject(armiesVal)) continue;
+      const uid = armiesVal.anchorIdStr || keyUid;
+      const score = toNonNegInt(armiesVal.hostscore);
+      if (uid && score !== null) {
+        upsertParticipant(map, uid, { score });
       }
     }
   }
@@ -306,7 +315,16 @@ export function applyLinkMicArmies(
   const sameBattlePrev = prev && prev.battleId === battleId ? prev : null;
   const map = seedMapFromPrev(prev, battleId);
 
-  if (isObject(raw.armies)) {
+  if (Array.isArray(raw.armies)) {
+    for (const entry of raw.armies) {
+      if (!isObject(entry)) continue;
+      const armies = isObject(entry.value) ? entry.value : null;
+      const uid = armies?.anchorIdStr || entry.key;
+      const score = toNonNegInt(armies?.hostscore);
+      if (!uid || score === null) continue;
+      upsertParticipant(map, uid, { score });
+    }
+  } else if (isObject(raw.armies)) {
     for (const [keyUid, armiesVal] of Object.entries(raw.armies)) {
       if (!isObject(armiesVal)) continue;
       const uid = armiesVal.anchorIdStr || keyUid;

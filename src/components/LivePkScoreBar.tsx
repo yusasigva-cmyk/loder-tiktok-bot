@@ -69,7 +69,7 @@ export function LivePkScoreBar({ pk, compact = false }: LivePkScoreBarProps) {
         <div className="flex items-center gap-1 rounded-md bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-mono-tabular font-bold uppercase tracking-wider text-white shrink-0">
           <Swords className="h-3 w-3 text-[#EC4899]" />
           <span>{phaseLabel}</span>
-          {remainingMs !== null && remainingMs > 0 && (
+          {remainingMs !== null && (
             <span className="text-[#7DD3FC]">{formatCountdown(remainingMs)}</span>
           )}
         </div>

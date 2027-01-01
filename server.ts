@@ -6,19 +6,37 @@ import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import { loadCuratedFeed, runSmartDiscovery } from './server/discovery.ts';
+import { buildProjectBackupTxt, buildProjectBackupZip } from './server/projectBackup.ts';
 import {
   getLiveChatConnectorStatus,
+  handleLiveChatSend,
   handleLiveChatSse,
   startDefaultLiveChatMonitor,
 } from './server/liveChat.ts';
 import { listSpamViolations } from './server/spamDetector.ts';
 import { sharedModerationEngine } from './server/moderationEngine.ts';
-import { clearModerationLogs, listModerationLogs } from './server/moderationLogs.ts';
+import {
+  addUserModerationNote,
+  clearModerationLogs,
+  deleteUserModerationNote,
+  listModerationLogs,
+  listUserModerationNotes,
+} from './server/moderationLogs.ts';
+import {
+  adminTokenLoginHandler,
+  adminTokenLogoutHandler,
+  getModerationAdminAuthStatus,
+  requireModerationAdmin,
+} from './server/moderationAuth.ts';
 import {
   getModerationSettings,
   resetModerationSettings,
   updateModerationSettings,
 } from './server/moderationSettings.ts';
+import {
+  publishModerationEvent,
+  subscribeModerationStream,
+} from './server/moderationStream.ts';
 import { privacyPageHandler, termsPageHandler } from './server/legalPages.ts';
 import {
   corsAllowlistMiddleware,
@@ -126,20 +144,57 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
-// Project ZIP backup download (strictly fixed path, no user input)
-app.get('/api/backup/zip', (_req: Request, res: Response) => {
-  const backupPath = path.resolve(process.cwd(), 'loder-tiktok-bot-backup.zip');
-  if (!fs.existsSync(backupPath)) {
-    res.status(404).json({ error: 'ZIP yedek dosyası bulunamadı.' });
-    return;
-  }
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Cache-Control', 'no-store');
-  res.download(backupPath, 'loder-tiktok-bot-backup.zip', (err) => {
-    if (err && !res.headersSent) {
-      res.status(500).json({ error: 'ZIP dosyası indirilemedi.' });
+// Dynamic up-to-date project ZIP backup download (no user input, strictly excludes secrets & build/runtime artifacts)
+let activeBackupPromise: Promise<ReturnType<typeof buildProjectBackupZip>> | null = null;
+app.get('/api/backup/zip', async (_req: Request, res: Response) => {
+  try {
+    if (!activeBackupPromise) {
+      activeBackupPromise = Promise.resolve().then(() => buildProjectBackupZip(process.cwd())).finally(() => {
+        activeBackupPromise = null;
+      });
     }
-  });
+    const archive = await activeBackupPromise;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${archive.fileName}"`);
+    res.setHeader('Content-Length', String(archive.buffer.length));
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Backup-File-Count', String(archive.fileCount));
+    res.end(archive.buffer);
+  } catch (err) {
+    console.error('Dynamic backup ZIP generation failed:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Güncel proje ZIP dosyası oluşturulamadı.' });
+    }
+  }
+});
+
+let activeBackupTxtPromise: Promise<ReturnType<typeof buildProjectBackupTxt>> | null = null;
+app.get('/api/backup/txt', async (_req: Request, res: Response) => {
+  try {
+    if (!activeBackupTxtPromise) {
+      activeBackupTxtPromise = Promise.resolve()
+        .then(() => buildProjectBackupTxt(process.cwd()))
+        .finally(() => {
+          activeBackupTxtPromise = null;
+        });
+    }
+    const archive = await activeBackupTxtPromise;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${archive.fileName}"`);
+    res.setHeader('Content-Length', String(archive.buffer.length));
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Backup-File-Count', String(archive.fileCount));
+    res.end(archive.buffer);
+  } catch (err) {
+    console.error('Dynamic backup TXT generation failed:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Güncel proje TXT dosyası oluşturulamadı.' });
+    }
+  }
 });
 
 // ==================== OFFICIAL TIKTOK OAUTH 2.0 (PKCE + STATE) ====================
@@ -677,6 +732,8 @@ app.get('/api/live/chat/status/:handle', (req: Request, res: Response) => {
   res.json(getLiveChatConnectorStatus(handle));
 });
 
+app.post('/api/live/chat/:handle/send', handleLiveChatSend);
+
 app.get('/api/live/spam-events', (req: Request, res: Response) => {
   const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
   const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
@@ -694,40 +751,156 @@ app.get('/api/moderation/capabilities', (_req: Request, res: Response) => {
   res.json({ capabilities: sharedModerationEngine.getCapabilities() });
 });
 
-app.get('/api/moderation/settings', (_req: Request, res: Response) => {
+app.get('/api/moderation/auth-status', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ adminAuth: getModerationAdminAuthStatus(req) });
+});
+
+app.post('/api/moderation/auth/login', adminTokenLoginHandler);
+app.post('/api/moderation/auth/logout', adminTokenLogoutHandler);
+
+app.get('/api/moderation/settings', (req: Request, res: Response) => {
   res.json({
     settings: getModerationSettings(),
     capabilities: sharedModerationEngine.getCapabilities(),
+    adminAuth: getModerationAdminAuthStatus(req),
   });
 });
 
-app.put('/api/moderation/settings', (req: Request, res: Response) => {
+app.get('/api/moderation/stream', (req: Request, res: Response) => {
+  const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : '';
+  const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : '';
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId.trim() : undefined;
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const initPayload = {
+    settings: getModerationSettings(),
+    capabilities: sharedModerationEngine.getCapabilities(),
+    adminAuth: getModerationAdminAuthStatus(req),
+    stats: sharedModerationEngine.getStats(cleanHandle || undefined, roomId || undefined),
+    logs: listModerationLogs({
+      handle: cleanHandle || undefined,
+      roomId: roomId || undefined,
+      limit: 80,
+    }),
+    history: sharedModerationEngine.getUserHistory(
+      cleanHandle || undefined,
+      60,
+      roomId || undefined
+    ),
+    notes: listUserModerationNotes({
+      handle: cleanHandle || undefined,
+      limit: 120,
+    }),
+    aiStats: sharedModerationEngine.getAiStats(),
+    connectedAt: new Date().toISOString(),
+  };
+
+  const unsubscribe = subscribeModerationStream(res, cleanHandle, initPayload);
+  req.on('close', () => {
+    unsubscribe();
+    if (!res.writableEnded) res.end();
+  });
+});
+
+app.get('/api/moderation/ai-status', (_req: Request, res: Response) => {
+  res.json({ aiStats: sharedModerationEngine.getAiStats() });
+});
+
+app.get('/api/moderation/notes', (req: Request, res: Response) => {
+  const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
+  const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
+  const uniqueId = typeof req.query.uniqueId === 'string' ? req.query.uniqueId : undefined;
+  const limitNum = typeof req.query.limit === 'string' ? Number(req.query.limit) : 80;
+  res.json({
+    notes: listUserModerationNotes({
+      handle: cleanHandle || undefined,
+      uniqueId: uniqueId || undefined,
+      limit: Number.isFinite(limitNum) ? limitNum : 80,
+    }),
+  });
+});
+
+app.post('/api/moderation/notes', requireModerationAdmin, (req: Request, res: Response) => {
+  const rawHandle = typeof req.body?.handle === 'string' ? req.body.handle : '';
+  const cleanHandle = sanitizeHandle(rawHandle);
+  const uniqueId = typeof req.body?.uniqueId === 'string' ? req.body.uniqueId : '';
+  const noteText = typeof req.body?.note === 'string' ? req.body.note : '';
+  const author = typeof req.body?.author === 'string' ? req.body.author : 'Moderatör';
+
+  if (!cleanHandle || !uniqueId.trim() || !noteText.trim()) {
+    res.status(400).json({ error: 'Oda, kullanıcı adı ve not metni gereklidir.' });
+    return;
+  }
+
+  const created = addUserModerationNote({
+    handle: cleanHandle,
+    uniqueId,
+    note: noteText,
+    author,
+  });
+  if (!created) {
+    res.status(400).json({ error: 'Not kaydedilemedi.' });
+    return;
+  }
+
+  publishModerationEvent('note_added', created, created.handle);
+  res.status(201).json({ note: created });
+});
+
+app.delete('/api/moderation/notes/:id', requireModerationAdmin, (req: Request, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  const handle = typeof req.query.handle === 'string' ? sanitizeHandle(req.query.handle) : '';
+  const uniqueId = typeof req.query.uniqueId === 'string' ? req.query.uniqueId.trim() : '';
+  const ok = deleteUserModerationNote(id);
+  if (!ok) {
+    res.status(404).json({ error: 'Silinecek not bulunamadı.' });
+    return;
+  }
+  publishModerationEvent('note_deleted', { id, handle, uniqueId }, handle || undefined);
+  res.json({ ok: true });
+});
+
+app.put('/api/moderation/settings', requireModerationAdmin, (req: Request, res: Response) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const next = updateModerationSettings(body);
   sharedModerationEngine.syncSpamDetectorOptions();
+  publishModerationEvent('settings_updated', next);
+  publishModerationEvent('ai_status', sharedModerationEngine.getAiStats());
   res.json({
     settings: next,
     capabilities: sharedModerationEngine.getCapabilities(),
+    adminAuth: getModerationAdminAuthStatus(req),
   });
 });
 
-app.post('/api/moderation/settings/reset', (_req: Request, res: Response) => {
+app.post('/api/moderation/settings/reset', requireModerationAdmin, (req: Request, res: Response) => {
   const next = resetModerationSettings();
   sharedModerationEngine.syncSpamDetectorOptions();
+  publishModerationEvent('settings_updated', next);
+  publishModerationEvent('ai_status', sharedModerationEngine.getAiStats());
   res.json({
     settings: next,
     capabilities: sharedModerationEngine.getCapabilities(),
+    adminAuth: getModerationAdminAuthStatus(req),
   });
 });
 
 app.get('/api/moderation/logs', (req: Request, res: Response) => {
   const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
   const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId.trim() : undefined;
   const category = typeof req.query.category === 'string' ? req.query.category : undefined;
   const uniqueId = typeof req.query.uniqueId === 'string' ? req.query.uniqueId : undefined;
   const limitNum = typeof req.query.limit === 'string' ? Number(req.query.limit) : 80;
   const logs = listModerationLogs({
     handle: cleanHandle || undefined,
+    roomId: roomId || undefined,
     category: category || undefined,
     uniqueId: uniqueId || undefined,
     limit: Number.isFinite(limitNum) ? limitNum : 80,
@@ -735,20 +908,24 @@ app.get('/api/moderation/logs', (req: Request, res: Response) => {
   res.json({ logs });
 });
 
-app.delete('/api/moderation/logs', (req: Request, res: Response) => {
+app.delete('/api/moderation/logs', requireModerationAdmin, (req: Request, res: Response) => {
   const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
   const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
   clearModerationLogs(cleanHandle || undefined);
+  publishModerationEvent('logs_cleared', { handle: cleanHandle || undefined }, cleanHandle || undefined);
+  publishModerationEvent('stats_updated', sharedModerationEngine.getStats(cleanHandle || undefined), cleanHandle || undefined);
   res.json({ ok: true });
 });
 
 app.get('/api/moderation/history', (req: Request, res: Response) => {
   const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
   const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId.trim() : undefined;
   const limitNum = typeof req.query.limit === 'string' ? Number(req.query.limit) : 60;
   const history = sharedModerationEngine.getUserHistory(
     cleanHandle || undefined,
-    Number.isFinite(limitNum) ? limitNum : 60
+    Number.isFinite(limitNum) ? limitNum : 60,
+    roomId || undefined
   );
   res.json({ history });
 });
@@ -756,8 +933,9 @@ app.get('/api/moderation/history', (req: Request, res: Response) => {
 app.get('/api/moderation/stats', (req: Request, res: Response) => {
   const rawHandle = typeof req.query.handle === 'string' ? req.query.handle : undefined;
   const cleanHandle = rawHandle ? sanitizeHandle(rawHandle) : undefined;
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId.trim() : undefined;
   res.json({
-    stats: sharedModerationEngine.getStats(cleanHandle || undefined),
+    stats: sharedModerationEngine.getStats(cleanHandle || undefined, roomId || undefined),
     capabilities: sharedModerationEngine.getCapabilities(),
   });
 });
@@ -1515,6 +1693,10 @@ app.get('/api/recordings/:id/thumb', async (req: Request, res: Response) => {
 
 app.get('/api/recordings/:id/chat', (req: Request, res: Response) => {
   const id = String(req.params.id || '');
+  if (!isValidRecordingId(id)) {
+    res.status(400).json({ error: 'Geçersiz kayıt kimliği.' });
+    return;
+  }
   const p = getRecordingFilePath(id, 'chat');
   if (!p) {
     res.status(404).json({ error: 'Bu kayıt için sohbet arşivi bulunmuyor.' });

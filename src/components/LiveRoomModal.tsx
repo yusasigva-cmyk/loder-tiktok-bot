@@ -15,11 +15,13 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
+  MoreHorizontal,
   Pause,
   Play,
   Radio,
   RefreshCw,
   Share2,
+  ShieldCheck,
   SlidersHorizontal,
   Square,
   Star,
@@ -67,13 +69,19 @@ interface LiveRoomModalProps {
   onShareLink: (url: string) => void;
 }
 
-type PlayerState =
-  | 'verifying'
-  | 'loading'
-  | 'playing'
-  | 'retrying'
-  | 'error'
-  | 'ended';
+type PlayerState = 'verifying' | 'loading' | 'playing' | 'retrying' | 'error' | 'ended';
+
+interface FloatingHeart {
+  id: number;
+  driftX: string;
+  driftXEnd: string;
+  rot: string;
+  rotEnd: string;
+  color: string;
+  size: number;
+}
+
+const HEART_COLORS = ['#fb7185', '#f472b6', '#f43f5e', '#c084fc', '#38bdf8'];
 
 const ERROR_TITLES: Record<LiveStreamErrorCode, string> = {
   stream_ended: 'Yayın Sona Erdi',
@@ -100,8 +108,7 @@ const ERROR_DESCRIPTIONS: Record<LiveStreamErrorCode, string> = {
     'Canlı yayın akış sunucusuna bağlanılamadı. Bağlantınızı kontrol edip yeniden deneyebilirsiniz.',
   unsupported_format:
     'Bu yayının video formatı veya codec yapısı tarayıcı oynatıcısı tarafından desteklenmiyor.',
-  player_init_failed:
-    'Canlı video oynatıcısı bu cihazda başlatılamadı.',
+  player_init_failed: 'Canlı video oynatıcısı bu cihazda başlatılamadı.',
 };
 
 const MAX_AUTO_RETRIES = 2;
@@ -138,6 +145,8 @@ export function LiveRoomModal({
   const streamInfoAbortRef = useRef<AbortController | null>(null);
   const requestGenRef = useRef(0);
   const streamInfoCacheRef = useRef<Map<string, { status: TikTokLiveStatus; ts: number }>>(new Map());
+  const prevLikeCountRef = useRef<number | null>(null);
+  const heartSeqRef = useRef(0);
   const dragStateRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -154,12 +163,16 @@ export function LiveRoomModal({
   const [playerState, setPlayerState] = useState<PlayerState>('verifying');
   const [errorCode, setErrorCode] = useState<LiveStreamErrorCode | null>(null);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
-  const [isMuted, setIsMuted] = useState<boolean>(false); // Sound ON by default per user spec
+  const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [showActionsSheet, setShowActionsSheet] = useState(false);
+  const [openModeratorsToken, setOpenModeratorsToken] = useState(0);
   const [qualityMode, setQualityMode] = useState<'auto' | 'origin' | '1080p60' | '720p'>('auto');
-  const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; width: number; height: number; bitrate: number; frameRate?: number }>>([]);
+  const [hlsLevels, setHlsLevels] = useState<
+    Array<{ index: number; width: number; height: number; bitrate: number; frameRate?: number }>
+  >([]);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
@@ -171,12 +184,13 @@ export function LiveRoomModal({
   const [recError, setRecError] = useState<string | null>(null);
   const [lastCompletedRec, setLastCompletedRec] = useState<LiveRecordingRecord | null>(null);
   const [liveTickSec, setLiveTickSec] = useState(0);
-  const [broadcastTick, setBroadcastTick] = useState(0);
   const [swipeDir, setSwipeDir] = useState<'next' | 'prev' | null>(null);
   const [swipeTransitionKey, setSwipeTransitionKey] = useState(0);
-  const [showSwipeHint, setShowSwipeHint] = useState(true);
   const [pkState, setPkState] = useState<LivePkState | null>(null);
   const [liveLikeCount, setLiveLikeCount] = useState<number | null>(null);
+  const [likePopKey, setLikePopKey] = useState(0);
+  const [floatingHearts, setFloatingHearts] = useState<FloatingHeart[]>([]);
+  const [viewportHeight, setViewportHeight] = useState<number | null>(null);
 
   const liveElementId = live ? `live-room-${live.handle.toLowerCase()}` : '';
   const swipeableList = liveList.length > 1 ? liveList : [];
@@ -185,26 +199,87 @@ export function LiveRoomModal({
     : -1;
   const canSwipe = Boolean(onSelectLive && swipeableList.length > 1 && currentIndex >= 0);
 
-  // Sync preferred default quality when modal opens for a new handle
+  // Spawn lightweight floating heart visual (never mutates server likeCount!)
+  const spawnHeartBurst = useCallback((count = 1) => {
+    const created: FloatingHeart[] = [];
+    for (let i = 0; i < count; i++) {
+      const id = ++heartSeqRef.current;
+      const drift = Math.round((Math.random() - 0.5) * 32);
+      const driftEnd = Math.round((Math.random() - 0.5) * 44);
+      const rot = Math.round((Math.random() - 0.5) * 26);
+      const rotEnd = Math.round((Math.random() - 0.5) * 36);
+      created.push({
+        id,
+        driftX: `${drift}px`,
+        driftXEnd: `${driftEnd}px`,
+        rot: `${rot}deg`,
+        rotEnd: `${rotEnd}deg`,
+        color: HEART_COLORS[id % HEART_COLORS.length],
+        size: 16 + (id % 3) * 4,
+      });
+    }
+    setFloatingHearts((prev) => [...prev.slice(-14), ...created]);
+    setLikePopKey((k) => k + 1);
+    const ids = new Set(created.map((h) => h.id));
+    window.setTimeout(() => {
+      if (mountedRef.current) {
+        setFloatingHearts((prev) => prev.filter((h) => !ids.has(h.id)));
+      }
+    }, 1750);
+  }, []);
+
+  // Track mobile keyboard resizing via visualViewport so bottom composer stays visible
+  useEffect(() => {
+    if (!live || typeof window === 'undefined' || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const update = () => {
+      if (window.innerWidth < 768) {
+        setViewportHeight(Math.round(vv.height));
+      } else {
+        setViewportHeight(null);
+      }
+    };
+    update();
+    vv.addEventListener('resize', update);
+    window.addEventListener('resize', update);
+    return () => {
+      vv.removeEventListener('resize', update);
+      window.removeEventListener('resize', update);
+    };
+  }, [live]);
+
+  // Reset per-room transient states when switching broadcasts
   useEffect(() => {
     setRecordQuality(recordingDefaultQuality);
     setRecError(null);
     setLastCompletedRec(null);
     setQualityMode('auto');
     setShowQualityMenu(false);
+    setShowActionsSheet(false);
     setIsPaused(false);
     setPkState(null);
     setLiveLikeCount(null);
+    setFloatingHearts([]);
+    prevLikeCountRef.current = null;
   }, [live?.handle, recordingDefaultQuality]);
 
-  const handleRoomMetaUpdate = useCallback((meta: LiveChatRoomMeta) => {
-    if (typeof meta.likeCount === 'number' && Number.isFinite(meta.likeCount)) {
-      setLiveLikeCount(meta.likeCount);
-    }
-    if (typeof meta.viewerCount === 'number' && Number.isFinite(meta.viewerCount)) {
-      setCurrent((prev) => (prev ? { ...prev, viewerCount: meta.viewerCount } : prev));
-    }
-  }, []);
+  const handleRoomMetaUpdate = useCallback(
+    (meta: LiveChatRoomMeta) => {
+      if (typeof meta.likeCount === 'number' && Number.isFinite(meta.likeCount)) {
+        const prev = prevLikeCountRef.current;
+        if (prev !== null && meta.likeCount > prev) {
+          const delta = meta.likeCount - prev;
+          spawnHeartBurst(delta > 20 ? 3 : delta > 5 ? 2 : 1);
+        }
+        prevLikeCountRef.current = meta.likeCount;
+        setLiveLikeCount(meta.likeCount);
+      }
+      if (typeof meta.viewerCount === 'number' && Number.isFinite(meta.viewerCount)) {
+        setCurrent((prev) => (prev ? { ...prev, viewerCount: meta.viewerCount } : prev));
+      }
+    },
+    [spawnHeartBurst]
+  );
 
   // Listen to fullscreen state changes
   useEffect(() => {
@@ -214,15 +289,6 @@ export function LiveRoomModal({
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
-
-  // Tick broadcast duration counter every second while live
-  useEffect(() => {
-    if (!current?.isLive || playerState === 'ended') {
-      return;
-    }
-    const id = window.setInterval(() => setBroadcastTick((t) => t + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [current?.isLive, playerState]);
 
   // Smooth 1-second local counter tick while recording is active (server remains authoritative)
   useEffect(() => {
@@ -285,7 +351,6 @@ export function LiveRoomModal({
     [destroyEngines]
   );
 
-  // Track mount lifetime and stop all audio & in-flight fetches on unmount
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -295,7 +360,6 @@ export function LiveRoomModal({
     };
   }, [destroyEngines]);
 
-  // Apply a verified TikTokLiveStatus snapshot cleanly
   const applyVerifiedStatus = useCallback(
     (st: TikTokLiveStatus) => {
       setCurrent(st);
@@ -321,7 +385,6 @@ export function LiveRoomModal({
     [setFailure]
   );
 
-  // Verify real stream info whenever live handle changes (with AbortController + 45s cache)
   const verifyAndLoadStreamInfo = useCallback(
     async (handle: string, isManual = false) => {
       const lower = handle.toLowerCase();
@@ -389,7 +452,6 @@ export function LiveRoomModal({
     [applyVerifiedStatus, setFailure]
   );
 
-  // Switch cleanly to next/previous live stream in the queue
   const navigateLive = useCallback(
     (direction: 'next' | 'prev') => {
       if (!canSwipe || !onSelectLive) return;
@@ -398,7 +460,6 @@ export function LiveRoomModal({
       const target = swipeableList[nextIndex];
       if (!target || target.handle.toLowerCase() === live?.handle.toLowerCase()) return;
 
-      setShowSwipeHint(false);
       setSwipeDir(direction);
       setSwipeTransitionKey((k) => k + 1);
       streamInfoAbortRef.current?.abort();
@@ -408,7 +469,7 @@ export function LiveRoomModal({
     [canSwipe, currentIndex, destroyEngines, live?.handle, onSelectLive, swipeableList]
   );
 
-  // Background prefetch adjacent live streams so the next swipe starts instantly
+  // Background prefetch adjacent live streams for instant swipe
   useEffect(() => {
     if (!canSwipe || playerState !== 'playing') return;
     const len = swipeableList.length;
@@ -435,16 +496,13 @@ export function LiveRoomModal({
               streamInfoCacheRef.current.set(lower, { status: data.status, ts: Date.now() });
             }
           })
-          .catch(() => {
-            // Silent optional prefetch
-          });
+          .catch(() => {});
       });
     }, 650);
 
     return () => window.clearTimeout(timer);
   }, [canSwipe, currentIndex, live?.handle, playerState, swipeableList]);
 
-  // Keyboard shortcuts: ArrowDown/ArrowUp swipe between live streams, Escape closes
   useEffect(() => {
     if (!live) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -454,6 +512,10 @@ export function LiveRoomModal({
         return;
       }
       if (e.key === 'Escape') {
+        if (showActionsSheet) {
+          setShowActionsSheet(false);
+          return;
+        }
         destroyEngines();
         onClose();
       } else if (e.key === 'ArrowDown' && canSwipe) {
@@ -466,9 +528,8 @@ export function LiveRoomModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canSwipe, destroyEngines, live, navigateLive, onClose]);
+  }, [canSwipe, destroyEngines, live, navigateLive, onClose, showActionsSheet]);
 
-  // Opening a new live room: silence feed audio immediately and run strict verification
   useEffect(() => {
     if (!live) {
       streamInfoAbortRef.current?.abort();
@@ -503,8 +564,6 @@ export function LiveRoomModal({
     setErrorCode(null);
     setErrorDetail(null);
     triedUrlsRef.current.add(selectedOption.proxyUrl);
-
-    // Register with CentralAudioManager so only this live room plays sound
     audioManager.register(liveElementId, el);
 
     const startPlayback = () => {
@@ -520,33 +579,23 @@ export function LiveRoomModal({
 
     const tryFallbackOrFail = (code: LiveStreamErrorCode, detail?: string) => {
       if (!mountedRef.current) return;
-
-      // 1) Try an alternate stream option (e.g. HLS failed -> FLV fallback)
-      const alternate = current.streamOptions.find(
-        (o) => !triedUrlsRef.current.has(o.proxyUrl)
-      );
+      const alternate = current.streamOptions.find((o) => !triedUrlsRef.current.has(o.proxyUrl));
       if (alternate) {
         setSelectedOption(alternate);
         return;
       }
-
-      // 2) Retry transient network errors up to MAX_AUTO_RETRIES
       if (code === 'network_error' && retryCountRef.current < MAX_AUTO_RETRIES) {
         retryCountRef.current += 1;
         setPlayerState('retrying');
         destroyEngines();
         retryTimerRef.current = window.setTimeout(() => {
-          if (mountedRef.current) {
-            setReloadToken((n) => n + 1);
-          }
+          if (mountedRef.current) setReloadToken((n) => n + 1);
         }, 1500 * retryCountRef.current);
         return;
       }
-
       setFailure(code, detail);
     };
 
-    // Wait for real frames before marking player as 'playing'
     const onPlaying = () => {
       if (!mountedRef.current) return;
       if (el.readyState >= 2 || el.videoWidth > 0) {
@@ -608,17 +657,16 @@ export function LiveRoomModal({
             if (!data.fatal || !mountedRef.current) return;
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               const status = data.response?.code;
-              if (status === 401 || status === 403) {
-                tryFallbackOrFail('stream_restricted');
-              } else if (status === 404 || status === 410) {
-                tryFallbackOrFail('stream_ended');
-              } else if (status === 415) {
-                tryFallbackOrFail('unsupported_format');
-              } else {
-                const detail = status
-                  ? `Canlı akış sunucusu HTTP ${status} döndü. Backend bağlantısını veya yayın durumunu kontrol edin.`
-                  : 'Canlı akış sunucusuna erişilemedi (ağ hatası veya CORS/bağlantı kesildi).';
-                tryFallbackOrFail('network_error', detail);
+              if (status === 401 || status === 403) tryFallbackOrFail('stream_restricted');
+              else if (status === 404 || status === 410) tryFallbackOrFail('stream_ended');
+              else if (status === 415) tryFallbackOrFail('unsupported_format');
+              else {
+                tryFallbackOrFail(
+                  'network_error',
+                  status
+                    ? `Canlı akış sunucusu HTTP ${status} döndü.`
+                    : 'Canlı akış sunucusuna erişilemedi.'
+                );
               }
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               hls.recoverMediaError();
@@ -627,11 +675,9 @@ export function LiveRoomModal({
             }
           });
 
-          const resolvedStreamUrl = apiUrl(selectedOption.proxyUrl);
-          hls.loadSource(resolvedStreamUrl);
+          hls.loadSource(apiUrl(selectedOption.proxyUrl));
           hls.attachMedia(el);
         } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
-          // Native HLS (Safari / iOS)
           el.src = apiUrl(selectedOption.proxyUrl);
           el.load();
           startPlayback();
@@ -640,7 +686,7 @@ export function LiveRoomModal({
         }
       } else if (selectedOption.format === 'flv') {
         if (!mpegts.isSupported()) {
-          tryFallbackOrFail('unsupported_format', 'Tarayıcınız FLV canlı yayın akışını (MSE) desteklemiyor.');
+          tryFallbackOrFail('unsupported_format', 'Tarayıcınız FLV canlı yayın akışını desteklemiyor.');
         } else {
           const player = mpegts.createPlayer(
             {
@@ -663,13 +709,9 @@ export function LiveRoomModal({
           player.on(mpegts.Events.ERROR, (errType: string, errDetail: string) => {
             if (!mountedRef.current) return;
             if (errType === mpegts.ErrorTypes.NETWORK_ERROR) {
-              if (/403|401/.test(String(errDetail))) {
-                tryFallbackOrFail('stream_restricted');
-              } else if (/404|410/.test(String(errDetail))) {
-                tryFallbackOrFail('stream_ended');
-              } else {
-                tryFallbackOrFail('network_error');
-              }
+              if (/403|401/.test(String(errDetail))) tryFallbackOrFail('stream_restricted');
+              else if (/404|410/.test(String(errDetail))) tryFallbackOrFail('stream_ended');
+              else tryFallbackOrFail('network_error');
             } else if (errType === mpegts.ErrorTypes.MEDIA_ERROR) {
               tryFallbackOrFail('unsupported_format');
             } else {
@@ -698,16 +740,13 @@ export function LiveRoomModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedOption, reloadToken, liveElementId]);
 
-  // Keep mute synchronized via CentralAudioManager
   useEffect(() => {
     if (!liveElementId) return;
     audioManager.setMuted(isMuted);
-    if (!isMuted) {
-      setAudioBlocked(false);
-    }
+    if (!isMuted) setAudioBlocked(false);
   }, [isMuted, liveElementId]);
 
-  // Auto-poll live status every 20s: stop player immediately if ended or switch if roomId changes
+  // Auto-poll live status every 20s (only kill active video on authoritative statusCode === 4 ended)
   useEffect(() => {
     if (!live) return;
     const handle = live.handle;
@@ -726,15 +765,18 @@ export function LiveRoomModal({
           prev
             ? {
                 ...prev,
-                viewerCount: st.viewerCount,
+                viewerCount: st.isLive ? st.viewerCount : prev.viewerCount,
                 title: st.title || prev.title,
-                isLive: st.isLive,
+                isLive:
+                  st.isLive || st.errorCode !== 'stream_ended' || st.statusCode !== 4
+                    ? prev.isLive || st.isLive
+                    : false,
                 checkedAt: st.checkedAt,
               }
             : st
         );
 
-        if (!st.isLive) {
+        if (!st.isLive && st.errorCode === 'stream_ended' && st.statusCode === 4) {
           setSelectedOption(null);
           setFailure('stream_ended', ERROR_DESCRIPTIONS.stream_ended);
         } else if (
@@ -742,12 +784,11 @@ export function LiveRoomModal({
           currentRoomIdRef.current &&
           st.roomId !== currentRoomIdRef.current
         ) {
-          // Broadcast room changed — refresh stream cleanly
           currentRoomIdRef.current = st.roomId;
           void verifyAndLoadStreamInfo(handle, true);
         }
       } catch {
-        // Ignore transient poll errors; active video stream handles its own retry
+        // Ignore transient poll errors
       }
     };
 
@@ -766,14 +807,14 @@ export function LiveRoomModal({
 
   const displayName = nicknameHint || current.nickname || current.handle;
   const startedLabel = formatTurkishDate(current.startedAt);
-  const broadcastElapsedSec = (() => {
-    if (!current.startedAt) return null;
-    const ms = new Date(current.startedAt).getTime();
-    if (!Number.isFinite(ms)) return null;
-    return Math.max(0, Math.floor((Date.now() - ms) / 1000) + (broadcastTick * 0));
-  })();
   const showRealVideoStage = Boolean(selectedOption && playerState !== 'error' && playerState !== 'ended');
   const activeResolution = selectedOption?.resolution || current.streamResolution;
+  const resolutionBadge = (() => {
+    if (!activeResolution) return null;
+    const m = /^(\d+)x(\d+)$/i.exec(activeResolution);
+    const edge = m ? Math.min(Number(m[1]), Number(m[2])) : Number(activeResolution.split('x')[0]);
+    return Number.isFinite(edge) && edge > 0 ? `${edge}p` : null;
+  })();
 
   const parseHeightFromOption = (opt: LiveStreamOption): number => {
     if (opt.resolution) {
@@ -789,24 +830,28 @@ export function LiveRoomModal({
     return 0;
   };
 
-  const bestOption = [...current.streamOptions].sort((a, b) => {
-    const hDiff = parseHeightFromOption(b) - parseHeightFromOption(a);
-    if (hDiff !== 0) return hDiff;
-    return (b.bitrate ?? 0) - (a.bitrate ?? 0);
-  })[0] ?? null;
+  const bestOption =
+    [...current.streamOptions].sort((a, b) => {
+      const hDiff = parseHeightFromOption(b) - parseHeightFromOption(a);
+      if (hDiff !== 0) return hDiff;
+      return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+    })[0] ?? null;
 
   const option1080 = current.streamOptions.find((o) => parseHeightFromOption(o) >= 1080) ?? null;
-  const hls1080 = hlsLevels.find((l) => Math.max(l.width, l.height) >= 1080 && (l.frameRate ?? 0) >= 50)
-    ?? hlsLevels.find((l) => Math.min(l.width, l.height) >= 1080)
-    ?? null;
-  const option720 = current.streamOptions.find((o) => {
-    const h = parseHeightFromOption(o);
-    return h >= 700 && h <= 800;
-  }) ?? null;
-  const hls720 = hlsLevels.find((l) => {
-    const shortEdge = Math.min(l.width, l.height);
-    return shortEdge >= 700 && shortEdge <= 800;
-  }) ?? null;
+  const hls1080 =
+    hlsLevels.find((l) => Math.max(l.width, l.height) >= 1080 && (l.frameRate ?? 0) >= 50) ??
+    hlsLevels.find((l) => Math.min(l.width, l.height) >= 1080) ??
+    null;
+  const option720 =
+    current.streamOptions.find((o) => {
+      const h = parseHeightFromOption(o);
+      return h >= 700 && h <= 800;
+    }) ?? null;
+  const hls720 =
+    hlsLevels.find((l) => {
+      const shortEdge = Math.min(l.width, l.height);
+      return shortEdge >= 700 && shortEdge <= 800;
+    }) ?? null;
 
   const can1080p60 = Boolean(option1080 || hls1080);
   const can720p = Boolean(option720 || hls720);
@@ -836,17 +881,15 @@ export function LiveRoomModal({
       return;
     }
     if (mode === '1080p60') {
-      if (hls1080 && hlsRef.current) {
-        hlsRef.current.currentLevel = hls1080.index;
-      } else if (option1080 && option1080.proxyUrl !== selectedOption?.proxyUrl) {
+      if (hls1080 && hlsRef.current) hlsRef.current.currentLevel = hls1080.index;
+      else if (option1080 && option1080.proxyUrl !== selectedOption?.proxyUrl) {
         setSelectedOption(option1080);
       }
       return;
     }
     if (mode === '720p') {
-      if (hls720 && hlsRef.current) {
-        hlsRef.current.currentLevel = hls720.index;
-      } else if (option720 && option720.proxyUrl !== selectedOption?.proxyUrl) {
+      if (hls720 && hlsRef.current) hlsRef.current.currentLevel = hls720.index;
+      else if (option720 && option720.proxyUrl !== selectedOption?.proxyUrl) {
         setSelectedOption(option720);
       }
     }
@@ -867,22 +910,12 @@ export function LiveRoomModal({
     const container = stageContainerRef.current;
     if (!container) return;
     try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else if (typeof container.requestFullscreen === 'function') {
-        await container.requestFullscreen();
-      }
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (typeof container.requestFullscreen === 'function') await container.requestFullscreen();
     } catch {
       // ignore unsupported fullscreen API
     }
   };
-
-  const connectionBadge = (() => {
-    if (playerState === 'playing') return { label: 'Bağlı', dot: 'bg-emerald-400' };
-    if (playerState === 'retrying') return { label: 'Yeniden Bağlanıyor', dot: 'bg-amber-400 animate-pulse' };
-    if (playerState === 'verifying' || playerState === 'loading') return { label: 'Bağlanıyor', dot: 'bg-[#38BDF8] animate-pulse' };
-    return { label: 'Kesildi', dot: 'bg-zinc-500' };
-  })();
 
   const handleToggleMute = () => {
     setIsMuted((prev) => {
@@ -900,7 +933,6 @@ export function LiveRoomModal({
     void verifyAndLoadStreamInfo(current.handle, true);
   };
 
-  // Direct-DOM GPU drag gesture handlers (zero React re-renders during swipe)
   const resetSwipeTransform = () => {
     const layer = stageSwipeLayerRef.current;
     if (!layer) return;
@@ -930,7 +962,6 @@ export function LiveRoomModal({
     const dy = e.clientY - drag.startY;
     const dx = e.clientX - drag.startX;
     drag.lastY = e.clientY;
-
     if (!drag.engaged) {
       if (Math.abs(dy) < 10 && Math.abs(dx) < 10) return;
       if (Math.abs(dx) > Math.abs(dy)) {
@@ -938,9 +969,7 @@ export function LiveRoomModal({
         return;
       }
       drag.engaged = true;
-      setShowSwipeHint(false);
     }
-
     const layer = stageSwipeLayerRef.current;
     if (layer) {
       const clamped = Math.max(-160, Math.min(160, dy * 0.72));
@@ -960,21 +989,15 @@ export function LiveRoomModal({
     }
     const dy = e.clientY - drag.startY;
     const dt = Math.max(16, performance.now() - drag.startTime);
-    const velocity = Math.abs(dy) / dt;
-    const shouldSwitch = Math.abs(dy) >= 60 || (Math.abs(dy) >= 28 && velocity >= 0.45);
-
+    const shouldSwitch = Math.abs(dy) >= 60 || (Math.abs(dy) >= 28 && Math.abs(dy) / dt >= 0.45);
     const layer = stageSwipeLayerRef.current;
     if (layer) {
       layer.style.transition = 'none';
       layer.style.transform = 'translate3d(0, 0, 0)';
       layer.style.opacity = '1';
     }
-
-    if (shouldSwitch) {
-      navigateLive(dy < 0 ? 'next' : 'prev');
-    } else {
-      resetSwipeTransform();
-    }
+    if (shouldSwitch) navigateLive(dy < 0 ? 'next' : 'prev');
+    else resetSwipeTransform();
   };
 
   const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -986,335 +1009,37 @@ export function LiveRoomModal({
     navigateLive(e.deltaY > 0 ? 'next' : 'prev');
   };
 
+  const isLiveNow = current.isLive && playerState !== 'ended';
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`@${current.handle} canlı yayın`}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-0 md:p-4"
+      style={viewportHeight ? { height: `${viewportHeight}px` } : undefined}
+      className="fixed inset-0 z-50 flex h-[100dvh] w-full items-center justify-center overflow-hidden bg-black md:bg-black/95 md:p-4"
     >
       <div
-        className={`relative flex h-full w-full flex-col md:flex-row overflow-hidden bg-[#050507] md:rounded-3xl md:border md:border-white/[0.12] shadow-2xl transition-[max-width] duration-200 ${
+        className={`relative flex h-full w-full min-w-0 flex-col md:flex-row overflow-hidden bg-black md:rounded-3xl md:border md:border-white/[0.1] shadow-2xl transition-[max-width] duration-200 ${
           showChat
             ? chatExpanded
-              ? 'md:h-[min(92dvh,820px)] md:max-w-[980px]'
-              : 'md:h-[min(92dvh,800px)] md:max-w-[820px]'
-            : 'md:h-[min(92dvh,800px)] md:max-w-[440px]'
+              ? 'md:h-[min(92dvh,840px)] md:max-w-[1060px]'
+              : 'md:h-[min(92dvh,820px)] md:max-w-[920px]'
+            : 'md:h-[min(92dvh,820px)] md:max-w-[480px]'
         }`}
       >
-        {/* LEFT / TOP: REAL 9:16 LIVE VIDEO PLAYER STAGE (GPU-accelerated vertical swipe) */}
+        {/* LEFT / TOP COLUMN: CLEAN TOP BAR + WIDE OLED VIDEO STAGE */}
         <div
-          ref={stageContainerRef}
-          onPointerDown={handleStagePointerDown}
-          onPointerMove={handleStagePointerMove}
-          onPointerUp={handleStagePointerEnd}
-          onPointerCancel={handleStagePointerEnd}
-          onWheel={handleStageWheel}
-          className={`relative flex flex-col overflow-hidden bg-[#050507] touch-none select-none gpu-layer ${
+          className={`flex min-w-0 flex-col overflow-hidden bg-black ${
             showChat
               ? chatExpanded
-                ? 'h-[35dvh] md:h-full md:flex-1 md:min-w-[340px]'
-                : 'h-[58dvh] md:h-full md:w-[440px] md:shrink-0'
-              : 'h-full w-full'
+                ? 'shrink-0 md:shrink md:flex-1 md:h-full md:min-w-[340px]'
+                : 'shrink-0 md:shrink md:flex-1 md:h-full md:min-w-[380px]'
+              : 'flex-1 h-full w-full'
           }`}
         >
-        <div
-          ref={stageSwipeLayerRef}
-          key={swipeTransitionKey}
-          className={`relative flex h-full w-full flex-col gpu-layer ${
-            swipeDir === 'next'
-              ? 'animate-live-slide-up'
-              : swipeDir === 'prev'
-              ? 'animate-live-slide-down'
-              : ''
-          }`}
-        >
-        {/* REAL 9:16 LIVE VIDEO ELEMENT — never replaced by a fake static cover */}
-        <div className="absolute inset-0 bg-black">
-          <video
-            ref={videoRef}
-            playsInline
-            muted={isMuted}
-            className={`h-full w-full object-contain bg-black transition-opacity duration-200 gpu-layer ${
-              playerState === 'playing' ? 'opacity-100' : 'opacity-0'
-            }`}
-          />
-        </div>
-
-        {/* Contrast scrims */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 z-10 h-28 bg-gradient-to-b from-black/85 via-black/45 to-transparent"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-48 bg-gradient-to-t from-black/95 via-black/60 to-transparent"
-        />
-
-        {/* Top Bar */}
-        <div className="relative z-20 flex items-center justify-between gap-2 p-4">
-          <div className="flex items-center gap-2 min-w-0">
-            {current.isLive && playerState !== 'ended' ? (
-              <span className="inline-flex items-center gap-1.5 rounded-md bg-[#EF4444] px-2.5 py-1 text-[11px] font-bold tracking-wider text-white uppercase shadow">
-                <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
-                LIVE
-              </span>
-            ) : (
-              <span className="rounded-md bg-white/[0.14] px-2.5 py-1 text-[11px] font-semibold text-zinc-200">
-                Yayın Sona Erdi
-              </span>
-            )}
-
-            {current.isLive && playerState !== 'ended' && current.viewerCount !== null && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[11px] font-mono-tabular font-semibold text-white border border-white/10">
-                <Eye className="h-3.5 w-3.5 text-[#FCA5A5]" />
-                {formatCompactNumber(current.viewerCount)}
-              </span>
-            )}
-
-            {current.isLive && playerState !== 'ended' && liveLikeCount !== null && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[11px] font-mono-tabular font-semibold text-white border border-white/10">
-                <Heart className="h-3.5 w-3.5 text-[#F472B6]" />
-                {formatCompactNumber(liveLikeCount)}
-              </span>
-            )}
-
-            {activeRecordingForHandle && (
-              <span className="inline-flex items-center gap-1.5 rounded-md bg-[#991B1B]/90 border border-[#EF4444]/70 px-2 py-1 text-[10px] font-mono-tabular font-bold text-white uppercase shadow">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full bg-[#FCA5A5] ${
-                    activeRecordingForHandle.status === 'recording' ? 'animate-pulse' : ''
-                  }`}
-                />
-                {activeRecordingForHandle.status === 'paused' ? 'DURAKLATILDI' : 'REC'}{' '}
-                {formatDuration(activeRecordingForHandle.durationSec + liveTickSec)}
-              </span>
-            )}
-
-            {current.isLive && playerState !== 'ended' && (
-              <span className="hidden sm:inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[10px] font-medium text-zinc-200 border border-white/10">
-                <span className={`h-1.5 w-1.5 rounded-full ${connectionBadge.dot}`} />
-                {connectionBadge.label}
-              </span>
-            )}
-
-            {current.isLive && playerState !== 'ended' && broadcastElapsedSec !== null && (
-              <span className="hidden sm:inline-flex items-center rounded-md bg-black/65 px-2 py-1 text-[10px] font-mono-tabular text-zinc-200 border border-white/10">
-                {formatDuration(broadcastElapsedSec)}
-              </span>
-            )}
-
-            {playerState === 'playing' && selectedOption && (
-              <span className="rounded-md bg-black/65 px-2 py-1 text-[10px] font-mono-tabular font-semibold text-[#7DD3FC] border border-[#38BDF8]/30 uppercase">
-                {selectedOption.format}
-                {activeResolution ? ` · ${activeResolution.split('x')[0]}p` : ''}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                setShowChat((prev) => {
-                  const next = !prev;
-                  if (!next) setChatExpanded(false);
-                  return next;
-                });
-              }}
-              aria-label={showChat ? 'Sohbeti gizle' : 'Sohbeti göster'}
-              title={showChat ? 'Sohbeti gizle' : 'Sohbeti göster'}
-              className={`flex h-9 w-9 items-center justify-center rounded-full border transition-colors ${
-                showChat
-                  ? 'bg-[#A855F7]/25 border-[#A855F7]/60 text-[#E9D5FF]'
-                  : 'bg-black/65 border-white/15 text-zinc-200 hover:text-white'
-              }`}
-            >
-              <MessageSquare className="h-4 w-4" />
-            </button>
-            {showRealVideoStage && playerState === 'playing' && (
-              <button
-                type="button"
-                onClick={handleTogglePause}
-                aria-label={isPaused ? 'Yayını devam ettir' : 'Yayını duraklat'}
-                title={isPaused ? 'Devam et' : 'Duraklat'}
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-black/65 border border-white/15 text-white hover:bg-black/90"
-              >
-                {isPaused ? <Play className="h-4 w-4 fill-current" /> : <Pause className="h-4 w-4" />}
-              </button>
-            )}
-            {showRealVideoStage && (
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                aria-label={isMuted ? 'Sesi aç' : 'Sesi kapat'}
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-black/65 border border-white/15 text-white hover:bg-black/90"
-              >
-                {isMuted ? (
-                  <VolumeX className="h-4 w-4 text-[#EC4899]" />
-                ) : (
-                  <Volume2 className="h-4 w-4 text-[#38BDF8]" />
-                )}
-              </button>
-            )}
-            {showRealVideoStage && (
-              <button
-                type="button"
-                onClick={() => void handleToggleFullscreen()}
-                aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
-                title={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
-                className="hidden sm:flex h-9 w-9 items-center justify-center rounded-full bg-black/65 border border-white/15 text-zinc-200 hover:text-white"
-              >
-                {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={handleManualRetry}
-              aria-label="Yayın akışını yenile"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-black/65 border border-white/15 text-zinc-200 hover:text-white"
-            >
-              <RefreshCw
-                className={`h-4 w-4 ${
-                  refreshing || playerState === 'verifying' ? 'animate-spin' : ''
-                }`}
-              />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                destroyEngines();
-                onClose();
-              }}
-              aria-label="Canlı yayın ekranını kapat"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-black/65 border border-white/15 text-white hover:bg-black/90"
-            >
-              <X className="h-4.5 w-4.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Real-time PK battle score overlay on video stage */}
-        {pkState && current.isLive && playerState !== 'ended' && (
-          <div className="relative z-20 px-4 -mt-1">
-            <LivePkScoreBar pk={pkState} />
-          </div>
-        )}
-
-        {/* Center Status / Loading / Honest Error Overlay */}
-        <div className="relative z-20 flex flex-1 flex-col items-center justify-center px-6 text-center pointer-events-none">
-          {(playerState === 'verifying' || playerState === 'loading' || playerState === 'retrying') && (
-            <div className="flex flex-col items-center">
-              <div className="h-12 w-12 rounded-full border-2 border-white/20 border-t-[#EF4444] border-r-[#A855F7] animate-spin-smooth" />
-              <p className="mt-4 font-display text-sm font-semibold text-white">
-                {playerState === 'verifying'
-                  ? 'Gerçek canlı yayın akışı doğrulanıyor…'
-                  : playerState === 'retrying'
-                  ? `Bağlantı yenileniyor (${retryCountRef.current}/${MAX_AUTO_RETRIES})…`
-                  : `Canlı ${selectedOption?.format.toUpperCase() || ''} akışı başlatılıyor…`}
-              </p>
-              <p className="mt-1 text-xs text-zinc-400">
-                Yayın görüntüsü gelene kadar oynatıcı hazır olarak işaretlenmez.
-              </p>
-            </div>
-          )}
-
-          {playerState === 'playing' && audioBlocked && !isMuted && (
-            <button
-              type="button"
-              onClick={() => {
-                setAudioBlocked(false);
-                audioManager.activate(liveElementId, { autoplay: true, muted: false });
-              }}
-              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-black/90 border border-[#38BDF8]/60 px-4 py-2 text-xs font-semibold text-white shadow-xl"
-            >
-              <Volume2 className="h-4 w-4 text-[#38BDF8]" />
-              Sesi açmak için dokun
-            </button>
-          )}
-
-          {(playerState === 'error' || playerState === 'ended') && errorCode && (
-            <div className="pointer-events-auto w-full max-w-sm rounded-2xl border border-white/[0.12] bg-[#0D0D14]/95 p-6 text-center shadow-2xl">
-              <div
-                className={`mx-auto flex h-12 w-12 items-center justify-center rounded-full ${
-                  playerState === 'ended'
-                    ? 'bg-white/[0.08] text-zinc-300'
-                    : 'bg-[#EF4444]/20 text-[#FCA5A5]'
-                }`}
-              >
-                {playerState === 'ended' ? (
-                  <Info className="h-6 w-6" />
-                ) : (
-                  <AlertCircle className="h-6 w-6" />
-                )}
-              </div>
-
-              <h2 className="mt-3 font-display text-base font-bold text-white">
-                {ERROR_TITLES[errorCode]}
-              </h2>
-              <p className="mt-2 text-xs text-zinc-300 leading-relaxed">
-                {errorDetail || ERROR_DESCRIPTIONS[errorCode]}
-              </p>
-
-              <p className="mt-3 text-[11px] font-mono-tabular text-zinc-500">
-                Durum kodu: {errorCode}
-              </p>
-
-              {playerState === 'error' && (
-                <button
-                  type="button"
-                  onClick={handleManualRetry}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-white/[0.15] bg-white/[0.07] px-4 py-2 text-xs font-semibold text-white hover:bg-white/[0.12]"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Yeniden Dene
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Floating right-edge vertical swipe controls & queue counter */}
-        {canSwipe && (
-          <div
-            data-no-swipe="true"
-            className="absolute right-3 top-1/2 -translate-y-1/2 z-30 flex flex-col items-center gap-1.5"
-          >
-            <button
-              type="button"
-              onClick={() => navigateLive('prev')}
-              aria-label="Önceki canlı yayın"
-              title="Önceki yayın (↑)"
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/80 text-white hover:border-[#38BDF8]/70 hover:bg-black active:scale-95 transition-transform duration-150"
-            >
-              <ChevronUp className="h-4.5 w-4.5" />
-            </button>
-            <span className="rounded-md bg-black/80 border border-white/10 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold text-zinc-200">
-              {currentIndex + 1}/{swipeableList.length}
-            </span>
-            <button
-              type="button"
-              onClick={() => navigateLive('next')}
-              aria-label="Sonraki canlı yayın"
-              title="Sonraki yayın (↓)"
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/80 text-white hover:border-[#38BDF8]/70 hover:bg-black active:scale-95 transition-transform duration-150"
-            >
-              <ChevronDown className="h-4.5 w-4.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Brief first-open swipe hint */}
-        {canSwipe && showSwipeHint && playerState === 'playing' && (
-          <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 rounded-full border border-white/15 bg-black/75 px-3 py-1 text-[10px] font-medium text-zinc-200">
-            ↑↓ Kaydırarak yayın değiştir
-          </div>
-        )}
-
-        {/* Bottom Stream Info & Actions */}
-        <div className="relative z-20 p-4 sm:p-5 space-y-3">
-          {/* Creator row */}
-          <div className="flex items-center justify-between gap-3">
+          {/* 1. ÜST BAR — Yayıncı avatarı, kullanıcı adı, beğeni + animasyon, izleyici sayısı, kapatma */}
+          <header className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-black px-3 pt-[max(0.55rem,env(safe-area-inset-top))] pb-2.5 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -1329,370 +1054,412 @@ export function LiveRoomModal({
                   src={apiUrl(current.avatarProxyUrl)}
                   alt={displayName}
                   referrerPolicy="no-referrer"
-                  className={`h-10 w-10 rounded-full object-cover shrink-0 ${
-                    current.isLive && playerState !== 'ended'
-                      ? 'ring-2 ring-[#EF4444]'
-                      : 'border border-white/20'
+                  className={`h-9 w-9 rounded-full object-cover shrink-0 ${
+                    isLiveNow ? 'ring-2 ring-rose-500' : 'border border-white/15'
                   }`}
                 />
               ) : (
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#EF4444] to-[#A855F7] text-xs font-bold text-white uppercase shrink-0">
+                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-zinc-800 text-xs font-bold text-white uppercase shrink-0">
                   {current.handle.slice(0, 2)}
                 </div>
               )}
               <div className="min-w-0">
-                <p className="font-display text-sm font-bold text-white truncate group-hover:text-[#38BDF8] transition-colors">
+                <p className="font-display text-[13px] font-semibold text-white truncate group-hover:text-sky-300 transition-colors">
                   {displayName}
                 </p>
-                <p className="text-[11px] font-mono-tabular text-zinc-300 truncate">
-                  @{current.handle}
-                  {startedLabel && current.isLive ? ` · ${startedLabel}` : ''}
-                </p>
+                <p className="text-[11px] text-zinc-400 truncate">@{current.handle}</p>
               </div>
             </button>
 
-            {/* Honest Real Preview Quality Switcher */}
-            {showRealVideoStage && (
-              <div className="relative shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Like count + heart animation trigger (visual burst only — never fakes TikTok count) */}
+              {isLiveNow && (
                 <button
                   type="button"
-                  onClick={() => setShowQualityMenu((v) => !v)}
-                  aria-label="Ön izleme kalitesi seç"
-                  className="inline-flex items-center gap-1 rounded-lg border border-white/[0.18] bg-black/75 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:border-[#38BDF8]/60"
+                  onClick={() => spawnHeartBurst(2)}
+                  aria-label="Beğeni animasyonu"
+                  title="Gerçek TikTok beğeni sayısı (yerel animasyon)"
+                  className="inline-flex h-8 items-center gap-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] px-2.5 text-[11px] font-mono-tabular font-semibold text-white transition-colors"
                 >
-                  <SlidersHorizontal className="h-3 w-3 text-[#38BDF8]" />
-                  {qualityMode === 'auto'
-                    ? 'Otomatik'
-                    : qualityMode === 'origin'
-                    ? 'Orijinal'
-                    : qualityMode === '1080p60'
-                    ? '1080p 60'
-                    : '720p'}
+                  <Heart
+                    key={likePopKey}
+                    className={`h-3.5 w-3.5 text-rose-400 fill-rose-400 ${
+                      likePopKey > 0 ? 'animate-live-like-pop' : ''
+                    }`}
+                  />
+                  <span>{liveLikeCount !== null ? formatCompactNumber(liveLikeCount) : '—'}</span>
                 </button>
-                {showQualityMenu && (
-                  <div className="absolute right-0 bottom-full mb-2 w-48 rounded-xl border border-white/[0.14] bg-[#0E0E16]/98 p-1.5 shadow-2xl z-30">
-                    {(
-                      [
-                        { id: 'auto', label: 'Otomatik', enabled: true, note: 'Bağlantıya göre uyarlanır' },
-                        { id: 'origin', label: 'Orijinal', enabled: true, note: bestOption?.resolution || 'En yüksek kaynak' },
+              )}
+
+              {/* Live viewer count */}
+              {isLiveNow && current.viewerCount !== null && (
+                <div
+                  aria-label={`${current.viewerCount} canlı izleyici`}
+                  className="inline-flex h-8 items-center gap-1 rounded-full bg-white/[0.08] px-2.5 text-[11px] font-mono-tabular font-semibold text-zinc-100"
+                >
+                  <Eye className="h-3.5 w-3.5 text-zinc-300" />
+                  <span>{formatCompactNumber(current.viewerCount)}</span>
+                </div>
+              )}
+
+              {/* Close stream button */}
+              <button
+                type="button"
+                onClick={() => {
+                  destroyEngines();
+                  onClose();
+                }}
+                aria-label="Canlı yayını kapat"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white/[0.08] text-white hover:bg-white/[0.16] transition-colors"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+          </header>
+
+          {/* 2. VİDEO ALANI — Pure OLED black, aspect-ratio preserved (object-contain, no crop), minimal indicators */}
+          <div
+            ref={stageContainerRef}
+            onPointerDown={handleStagePointerDown}
+            onPointerMove={handleStagePointerMove}
+            onPointerUp={handleStagePointerEnd}
+            onPointerCancel={handleStagePointerEnd}
+            onWheel={handleStageWheel}
+            className={`relative w-full overflow-hidden bg-black touch-none select-none gpu-layer ${
+              showChat
+                ? chatExpanded
+                  ? 'h-[32dvh] min-h-[200px] md:h-auto md:min-h-0 md:flex-1'
+                  : 'h-[43dvh] min-h-[230px] max-h-[50dvh] md:max-h-none md:h-auto md:min-h-0 md:flex-1'
+                : 'flex-1 h-full'
+            }`}
+          >
+            <div
+              ref={stageSwipeLayerRef}
+              key={swipeTransitionKey}
+              className={`relative flex h-full w-full flex-col gpu-layer ${
+                swipeDir === 'next'
+                  ? 'animate-live-slide-up'
+                  : swipeDir === 'prev'
+                  ? 'animate-live-slide-down'
+                  : ''
+              }`}
+            >
+              {/* Actual video stream element */}
+              <video
+                ref={videoRef}
+                playsInline
+                muted={isMuted}
+                className={`absolute inset-0 h-full w-full object-contain bg-black transition-opacity duration-200 gpu-layer ${
+                  playerState === 'playing' ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+
+              {/* Floating hearts layer (subtle, pointer-events-none) */}
+              {floatingHearts.length > 0 && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-3 bottom-14 z-20 h-40 w-16 overflow-hidden"
+                >
+                  {floatingHearts.map((h) => (
+                    <Heart
+                      key={h.id}
+                      style={
                         {
-                          id: '1080p60',
-                          label: '1080p 60 FPS',
-                          enabled: can1080p60,
-                          note: can1080p60 ? 'Kaynakta mevcut' : 'Kaynak sağlamıyor',
-                        },
-                        {
-                          id: '720p',
-                          label: '720p HD',
-                          enabled: can720p,
-                          note: can720p ? 'Kaynakta mevcut' : 'Kaynak sağlamıyor',
-                        },
-                      ] as const
-                    ).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        disabled={!item.enabled}
-                        onClick={() => applyQualityMode(item.id)}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[11px] transition-colors ${
-                          qualityMode === item.id
-                            ? 'bg-[#38BDF8]/20 text-white font-semibold'
-                            : item.enabled
-                            ? 'text-zinc-200 hover:bg-white/[0.08]'
-                            : 'text-zinc-500 cursor-not-allowed opacity-60'
-                        }`}
-                      >
-                        <span>{item.label}</span>
-                        <span className="text-[9px] text-zinc-400">{item.note}</span>
-                      </button>
-                    ))}
-                  </div>
+                          width: h.size,
+                          height: h.size,
+                          color: h.color,
+                          fill: h.color,
+                          '--heart-drift-x': h.driftX,
+                          '--heart-drift-x-end': h.driftXEnd,
+                          '--heart-rot': h.rot,
+                          '--heart-rot-end': h.rotEnd,
+                        } as React.CSSProperties
+                      }
+                      className="absolute right-3 bottom-0 animate-live-heart-float drop-shadow"
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* Minimal top-left micro-indicators (LIVE / REC only) */}
+              <div className="pointer-events-none absolute top-3 left-3 z-20 flex items-center gap-1.5">
+                {isLiveNow ? (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-rose-600/95 px-2 py-0.5 text-[10px] font-bold tracking-wide text-white shadow">
+                    <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                    LIVE
+                  </span>
+                ) : (
+                  <span className="rounded-md bg-white/[0.16] px-2 py-0.5 text-[10px] font-semibold text-zinc-200">
+                    Sona Erdi
+                  </span>
+                )}
+
+                {activeRecordingForHandle && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-black/80 border border-rose-500/60 px-2 py-0.5 text-[10px] font-mono-tabular font-semibold text-rose-200">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full bg-rose-500 ${
+                        activeRecordingForHandle.status === 'recording' ? 'animate-pulse' : ''
+                      }`}
+                    />
+                    {activeRecordingForHandle.status === 'paused' ? 'DURDU' : 'REC'}{' '}
+                    {formatDuration(activeRecordingForHandle.durationSec + liveTickSec)}
+                  </span>
                 )}
               </div>
-            )}
-          </div>
 
-          {current.title && (
-            <p className="text-xs text-white/95 line-clamp-2 drop-shadow">
-              {current.title}
-            </p>
-          )}
+              {/* Desktop PK score bar over video stage */}
+              {pkState && isLiveNow && (
+                <div className="hidden md:block absolute top-11 inset-x-3 z-20">
+                  <LivePkScoreBar pk={pkState} />
+                </div>
+              )}
 
-          {/* Manual Live Recording Bar (lossless MP4 via FFmpeg) */}
-          {onStartRecording && onStopRecording && (
-            <div className="space-y-2">
-              {recError && (
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EF4444]/50 bg-[#1A080C]/90 px-3 py-2 text-[11px] text-red-200">
-                  <span className="truncate">{recError}</span>
+              {/* Subtle bottom-left resolution tag only when playing */}
+              {playerState === 'playing' && selectedOption && (
+                <div className="pointer-events-none absolute bottom-3 left-3 z-20 text-[10px] font-mono-tabular font-medium text-white/75 drop-shadow">
+                  {selectedOption.format.toUpperCase()}
+                  {resolutionBadge ? ` · ${resolutionBadge}` : ''}
+                </div>
+              )}
+
+              {/* Minimal bottom-right controls over video (zero clutter) */}
+              <div
+                data-no-swipe="true"
+                className="absolute bottom-2.5 right-2.5 z-30 flex items-center gap-1.5"
+              >
+                {showRealVideoStage && playerState === 'playing' && (
                   <button
                     type="button"
-                    onClick={() => setRecError(null)}
-                    aria-label="Kayıt hatasını kapat"
-                    className="shrink-0 text-red-300 hover:text-white"
+                    onClick={handleTogglePause}
+                    aria-label={isPaused ? 'Yayını devam ettir' : 'Yayını duraklat'}
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-black/65 backdrop-blur-sm text-white hover:bg-black/90 transition-colors"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    {isPaused ? <Play className="h-3.5 w-3.5 fill-current" /> : <Pause className="h-3.5 w-3.5" />}
+                  </button>
+                )}
+
+                {showRealVideoStage && (
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    aria-label={isMuted ? 'Sesi aç' : 'Sesi kapat'}
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-black/65 backdrop-blur-sm text-white hover:bg-black/90 transition-colors"
+                  >
+                    {isMuted ? (
+                      <VolumeX className="h-3.5 w-3.5 text-rose-400" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+
+                {showRealVideoStage && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setShowQualityMenu((v) => !v)}
+                      aria-label="Yayın kalitesi seç"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/65 backdrop-blur-sm text-white hover:bg-black/90 transition-colors"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                    {showQualityMenu && (
+                      <div className="absolute right-0 bottom-full mb-2 w-44 rounded-2xl border border-white/[0.12] bg-[#0B0B10]/98 p-1.5 shadow-2xl z-40">
+                        {(
+                          [
+                            { id: 'auto', label: 'Otomatik', enabled: true },
+                            { id: 'origin', label: 'Orijinal', enabled: true },
+                            { id: '1080p60', label: '1080p 60 FPS', enabled: can1080p60 },
+                            { id: '720p', label: '720p HD', enabled: can720p },
+                          ] as const
+                        ).map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={!item.enabled}
+                            onClick={() => applyQualityMode(item.id)}
+                            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[11px] transition-colors ${
+                              qualityMode === item.id
+                                ? 'bg-white text-black font-semibold'
+                                : item.enabled
+                                ? 'text-zinc-200 hover:bg-white/[0.08]'
+                                : 'text-zinc-600 cursor-not-allowed'
+                            }`}
+                          >
+                            <span>{item.label}</span>
+                            {!item.enabled && <span className="text-[9px]">Yok</span>}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {showRealVideoStage && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleFullscreen()}
+                    aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
+                    className="hidden sm:flex h-8 w-8 items-center justify-center rounded-full bg-black/65 backdrop-blur-sm text-white hover:bg-black/90 transition-colors"
+                  >
+                    {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  </button>
+                )}
+
+                {!showChat && (
+                  <button
+                    type="button"
+                    onClick={() => setShowChat(true)}
+                    aria-label="Sohbeti aç"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-black hover:bg-zinc-200 transition-colors"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowQualityMenu(false);
+                    setShowActionsSheet((v) => !v);
+                  }}
+                  aria-label="Yayın araçları ve kayıt"
+                  title="Kayıt, moderatör ve yayın seçenekleri"
+                  className={`flex h-8 w-8 items-center justify-center rounded-full backdrop-blur-sm transition-colors ${
+                    showActionsSheet
+                      ? 'bg-white text-black'
+                      : 'bg-black/65 text-white hover:bg-black/90'
+                  }`}
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Minimal swipe arrows (only when multiple streams queued) */}
+              {canSwipe && (
+                <div
+                  data-no-swipe="true"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => navigateLive('prev')}
+                    aria-label="Önceki canlı yayın"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors"
+                  >
+                    <ChevronUp className="h-4 w-4" />
+                  </button>
+                  <span className="text-[10px] font-mono-tabular text-white/75 drop-shadow">
+                    {currentIndex + 1}/{swipeableList.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigateLive('next')}
+                    aria-label="Sonraki canlı yayın"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors"
+                  >
+                    <ChevronDown className="h-4 w-4" />
                   </button>
                 </div>
               )}
 
-              {activeRecordingForHandle ? (
-                <div className="rounded-2xl border border-[#EF4444]/60 bg-[#18070B]/95 p-2.5 shadow-xl">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#EF4444] text-white ${
-                          activeRecordingForHandle.status === 'recording' ? 'animate-pulse' : 'opacity-70'
-                        }`}
-                      >
-                        <span className="h-2 w-2 rounded-full bg-white" />
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-white flex items-center gap-1.5">
-                          <span>
-                            {activeRecordingForHandle.status === 'paused' ? 'DURAKLATILDI' : 'REC'}
-                          </span>
-                          <span className="font-mono-tabular text-[#FCA5A5]">
-                            {formatDuration(activeRecordingForHandle.durationSec + liveTickSec)}
-                          </span>
-                          {activeRecordingForHandle.mode === 'auto' && (
-                            <span className="rounded bg-[#A855F7]/30 px-1 py-[1px] text-[9px] text-[#E9D5FF]">
-                              AUTO
-                            </span>
-                          )}
-                        </p>
-                        <p className="text-[10px] font-mono-tabular text-zinc-300">
-                          {formatBytes(activeRecordingForHandle.fileSizeBytes)} · Kayıpsız MP4
-                        </p>
-                      </div>
-                    </div>
+              {/* Center loading / audio unlock / honest error state */}
+              <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center px-6 text-center">
+                {(playerState === 'verifying' || playerState === 'loading' || playerState === 'retrying') && (
+                  <div className="flex flex-col items-center">
+                    <div className="h-10 w-10 rounded-full border-2 border-white/15 border-t-white animate-spin-smooth" />
+                    <p className="mt-3 text-xs font-medium text-zinc-200">
+                      {playerState === 'verifying'
+                        ? 'Canlı yayın doğrulanıyor…'
+                        : playerState === 'retrying'
+                        ? `Bağlantı yenileniyor (${retryCountRef.current}/${MAX_AUTO_RETRIES})…`
+                        : 'Akış başlatılıyor…'}
+                    </p>
+                  </div>
+                )}
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {onPauseRecording && onResumeRecording && (
+                {playerState === 'playing' && audioBlocked && !isMuted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAudioBlocked(false);
+                      audioManager.activate(liveElementId, { autoplay: true, muted: false });
+                    }}
+                    className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-black/85 border border-white/25 px-4 py-2 text-xs font-semibold text-white shadow-xl"
+                  >
+                    <Volume2 className="h-4 w-4" />
+                    Sesi açmak için dokun
+                  </button>
+                )}
+
+                {(playerState === 'error' || playerState === 'ended') && errorCode && (
+                  <div className="pointer-events-auto w-full max-w-xs rounded-2xl border border-white/[0.12] bg-[#09090D]/95 p-5 text-center shadow-2xl">
+                    <div
+                      className={`mx-auto flex h-10 w-10 items-center justify-center rounded-full ${
+                        playerState === 'ended'
+                          ? 'bg-white/[0.08] text-zinc-300'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {playerState === 'ended' ? (
+                        <Info className="h-5 w-5" />
+                      ) : (
+                        <AlertCircle className="h-5 w-5" />
+                      )}
+                    </div>
+                    <h2 className="mt-2.5 font-display text-sm font-bold text-white">
+                      {ERROR_TITLES[errorCode]}
+                    </h2>
+                    <p className="mt-1.5 text-xs text-zinc-400 leading-relaxed">
+                      {errorDetail || ERROR_DESCRIPTIONS[errorCode]}
+                    </p>
+                    <div className="mt-4 flex items-center justify-center gap-2">
+                      {playerState === 'error' && (
                         <button
                           type="button"
-                          disabled={recBusy}
-                          onClick={() => {
-                            setRecBusy(true);
-                            setRecError(null);
-                            const op =
-                              activeRecordingForHandle.status === 'paused'
-                                ? onResumeRecording(activeRecordingForHandle.id)
-                                : onPauseRecording(activeRecordingForHandle.id);
-                            void op
-                              .catch((err) =>
-                                setRecError(err instanceof Error ? err.message : 'İşlem başarısız.')
-                              )
-                              .finally(() => setRecBusy(false));
-                          }}
-                          aria-label={
-                            activeRecordingForHandle.status === 'paused'
-                              ? 'Kayda devam et'
-                              : 'Kaydı duraklat'
-                          }
-                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 disabled:opacity-50"
+                          onClick={handleManualRetry}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200"
                         >
-                          {activeRecordingForHandle.status === 'paused' ? (
-                            <Play className="h-3.5 w-3.5 fill-current" />
-                          ) : (
-                            <Pause className="h-3.5 w-3.5" />
-                          )}
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Tekrar Dene
                         </button>
                       )}
-                      <button
-                        type="button"
-                        disabled={recBusy}
-                        onClick={() => {
-                          setRecBusy(true);
-                          setRecError(null);
-                          void onStopRecording(activeRecordingForHandle.id)
-                            .then((done) => {
-                              if (done && done.status === 'completed') {
-                                setLastCompletedRec(done);
-                              } else if (done?.errorMessage) {
-                                setRecError(done.errorMessage);
-                              }
-                            })
-                            .catch((err) =>
-                              setRecError(err instanceof Error ? err.message : 'Kayıt durdurulamadı.')
-                            )
-                            .finally(() => setRecBusy(false));
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#EF4444] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#DC2626] disabled:opacity-50"
+                      <a
+                        href={safeLiveUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-full border border-white/[0.16] bg-white/[0.06] px-4 py-2 text-xs font-semibold text-white hover:bg-white/[0.12]"
                       >
-                        <Square className="h-3 w-3 fill-current" />
-                        Durdur
-                      </button>
+                        TikTok
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
                     </div>
                   </div>
-                </div>
-              ) : lastCompletedRec ? (
-                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#38BDF8]/50 bg-[#08151F]/95 px-3 py-2.5 shadow-xl">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <CheckCircle2 className="h-4.5 w-4.5 shrink-0 text-[#38BDF8]" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-white truncate">Kayıt tamamlandı</p>
-                      <p className="text-[10px] font-mono-tabular text-zinc-300 truncate">
-                        {formatDuration(lastCompletedRec.durationSec)} ·{' '}
-                        {formatBytes(lastCompletedRec.fileSizeBytes)}
-                        {lastCompletedRec.resolution ? ` · ${lastCompletedRec.resolution}` : ''}
-                        {lastCompletedRec.fps ? ` · ${lastCompletedRec.fps}fps` : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {onOpenRecordingDownload && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenRecordingDownload(lastCompletedRec)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#38BDF8] px-2.5 py-1.5 text-[11px] font-bold text-black hover:bg-[#7DD3FC]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        İNDİR
-                      </button>
-                    )}
-                    {onOpenRecordingsArchive && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          destroyEngines();
-                          onClose();
-                          onOpenRecordingsArchive();
-                        }}
-                        aria-label="Kayıtlarımı aç"
-                        title="Kayıtlarım"
-                        className="rounded-lg border border-white/15 bg-white/10 p-1.5 text-zinc-200 hover:text-white"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : current.isLive && playerState !== 'ended' ? (
-                <div className="space-y-1.5">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={recBusy || !current.streamAvailable}
-                    title={
-                      current.streamAvailable
-                        ? 'Canlı yayını kayıpsız MP4 olarak kaydet'
-                        : 'Oynatılabilir yayın akışı olmadığından kayıt başlatılamaz'
-                    }
-                    onClick={() => {
-                      setRecBusy(true);
-                      setRecError(null);
-                      setLastCompletedRec(null);
-                      void onStartRecording(current.handle, recordQuality, keepPermanent)
-                        .then((started) => {
-                          if (!started) {
-                            setRecError('Kayıt başlatılamadı.');
-                          }
-                        })
-                        .catch((err) =>
-                          setRecError(err instanceof Error ? err.message : 'Kayıt başlatılamadı.')
-                        )
-                        .finally(() => setRecBusy(false));
-                    }}
-                    className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-[#EF4444]/70 bg-[#EF4444] py-2.5 text-xs font-extrabold tracking-wide text-white shadow-lg hover:bg-[#DC2626] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                  >
-                    <span className="h-2.5 w-2.5 rounded-full bg-white" />
-                    {recBusy ? 'BAŞLATILIYOR…' : 'REC · KAYDI BAŞLAT'}
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-pressed={keepPermanent}
-                    onClick={() => setKeepPermanent((prev) => !prev)}
-                    title={
-                      keepPermanent
-                        ? 'Otomatik 24 saat / 15 gün silmeden muaf tutulacak'
-                        : 'Normal 24 saatlik arşiv süresine tabi olacak'
-                    }
-                    className={`rounded-xl border px-2.5 py-2.5 text-[10px] font-bold transition-colors shrink-0 ${
-                      keepPermanent
-                        ? 'border-[#38BDF8]/70 bg-[#38BDF8]/20 text-[#7DD3FC]'
-                        : 'border-white/[0.16] bg-black/75 text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    {keepPermanent ? 'KALICI ✓' : '24s'}
-                  </button>
-
-                  <select
-                    value={recordQuality}
-                    onChange={(e) => setRecordQuality(e.target.value as RecordingQualityPref)}
-                    aria-label="Kayıt kalitesi seç"
-                    className="rounded-xl border border-white/[0.18] bg-black/80 px-2.5 py-2.5 text-[11px] font-semibold text-white focus:border-[#EF4444] focus:outline-none shrink-0"
-                  >
-                    <option value="auto">En Yüksek</option>
-                    <option value="origin">Orijinal</option>
-                    <option value="1080p">1080p</option>
-                    <option value="2160p">4K</option>
-                    <option value="1440p">1440p</option>
-                    <option value="720p">720p</option>
-                  </select>
-                </div>
-                <p className="text-[10px] text-zinc-400 text-center">
-                  Kayıt kalitesi ön izlemeden bağımsızdır: daima en yüksek gerçek kaynak kaydedilir.
-                </p>
+                )}
               </div>
-              ) : null}
+            </div>
+          </div>
+
+          {/* Clean single-line caption bar under video on desktop only */}
+          {current.title && (
+            <div className="hidden md:flex items-center justify-between gap-3 border-t border-white/[0.07] bg-black px-4 py-2.5 shrink-0">
+              <p className="text-xs text-zinc-300 truncate">{current.title}</p>
+              {startedLabel && isLiveNow && (
+                <span className="text-[11px] font-mono-tabular text-zinc-500 shrink-0">
+                  {startedLabel}
+                </span>
+              )}
             </div>
           )}
-
-          {/* Primary Official Fallback / Open on TikTok */}
-          <a
-            href={safeLiveUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm font-bold text-white shadow-xl transition-opacity hover:opacity-95 ${
-              current.isLive && playerState !== 'ended'
-                ? 'bg-gradient-to-r from-[#EF4444] via-[#EC4899] to-[#A855F7]'
-                : 'bg-white/[0.12] border border-white/[0.18]'
-            }`}
-          >
-            {current.isLive && playerState !== 'ended' && (
-              <Radio className="h-4 w-4 animate-pulse" />
-            )}
-            {current.isLive && playerState !== 'ended'
-              ? 'TikTok’ta Canlı Yayını Aç'
-              : 'TikTok Profilini Aç'}
-            <ExternalLink className="h-4 w-4" />
-          </a>
-
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => onToggleFavoriteFromLive(current)}
-              className={`flex items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-semibold transition-colors ${
-                isFavoriteCreator
-                  ? 'border-[#FDE047]/60 bg-[#FDE047]/15 text-[#FDE047]'
-                  : 'border-white/[0.14] bg-white/[0.06] text-white hover:bg-white/[0.1]'
-              }`}
-            >
-              <Star className={`h-3.5 w-3.5 ${isFavoriteCreator ? 'fill-current' : ''}`} />
-              {isFavoriteCreator ? 'Favoride' : 'Favoriye Ekle'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onShareLink(safeLiveUrl)}
-              className="flex items-center justify-center gap-1.5 rounded-xl border border-white/[0.14] bg-white/[0.06] py-2 text-xs font-semibold text-white hover:bg-white/[0.1] transition-colors"
-            >
-              <Share2 className="h-3.5 w-3.5" />
-              Paylaş
-            </button>
-          </div>
-        </div>
-        </div>
         </div>
 
-        {/* RIGHT / BOTTOM: INDEPENDENT REAL-TIME LIVE CHAT PANEL */}
+        {/* 3. CANLI SOHBET + MESAJ GÖNDERME + MODERATÖR YETKİLERİ */}
         {showChat && (
           <div
-            className={`min-h-0 overflow-hidden ${
+            className={`min-h-0 min-w-0 overflow-hidden ${
               chatExpanded
-                ? 'h-[65dvh] md:h-full md:w-[540px] md:shrink-0'
-                : 'h-[42dvh] md:h-full md:flex-1 md:min-w-[320px]'
+                ? 'flex-1 md:flex-none md:h-full md:w-[500px] md:shrink-0'
+                : 'flex-1 md:flex-none md:h-full md:w-[390px] lg:w-[420px] md:shrink-0'
             }`}
           >
             <LiveChatPanel
@@ -1700,6 +1467,7 @@ export function LiveRoomModal({
               liveUrl={safeLiveUrl}
               isStreamEnded={playerState === 'ended' || !current.isLive}
               isExpanded={chatExpanded}
+              openModeratorsToken={openModeratorsToken}
               onToggleExpand={() => setChatExpanded((prev) => !prev)}
               onHideChat={() => {
                 setShowChat(false);
@@ -1708,6 +1476,273 @@ export function LiveRoomModal({
               onPkUpdate={setPkState}
               onRoomMetaUpdate={handleRoomMetaUpdate}
             />
+          </div>
+        )}
+
+        {/* Collapsible Actions & Recording Sheet (keeps video unobstructed!) */}
+        {showActionsSheet && (
+          <div
+            className="absolute inset-0 z-40 flex items-end justify-center bg-black/70 backdrop-blur-[2px] md:items-center md:p-4"
+            onClick={() => setShowActionsSheet(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-t-3xl md:rounded-3xl border border-white/[0.12] bg-[#0B0B10] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-3 shadow-2xl"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-semibold text-white truncate">
+                    Yayın Araçları
+                  </h3>
+                  <p className="text-[11px] text-zinc-400 truncate">
+                    @{current.handle}
+                    {current.title ? ` · ${current.title}` : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowActionsSheet(false)}
+                  aria-label="Araçlar panelini kapat"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.08] text-white hover:bg-white/[0.16]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Quick actions */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onToggleFavoriteFromLive(current)}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-semibold transition-colors ${
+                    isFavoriteCreator
+                      ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                      : 'border-white/[0.1] bg-white/[0.05] text-white hover:bg-white/[0.1]'
+                  }`}
+                >
+                  <Star className={`h-3.5 w-3.5 ${isFavoriteCreator ? 'fill-current' : ''}`} />
+                  {isFavoriteCreator ? 'Favoride' : 'Favoriye Ekle'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onShareLink(safeLiveUrl)}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] py-2.5 text-xs font-semibold text-white hover:bg-white/[0.1] transition-colors"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  Paylaş
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowActionsSheet(false);
+                    setShowChat(true);
+                    setOpenModeratorsToken((n) => n + 1);
+                  }}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] py-2.5 text-xs font-semibold text-white hover:bg-white/[0.1] transition-colors"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-amber-300" />
+                  Moderatörler
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowActionsSheet(false);
+                    handleManualRetry();
+                  }}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] py-2.5 text-xs font-semibold text-white hover:bg-white/[0.1] transition-colors"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  Akışı Yenile
+                </button>
+              </div>
+
+              {/* Preserved lossless MP4 recording controls */}
+              {onStartRecording && onStopRecording && (
+                <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                  <p className="text-[11px] font-semibold text-zinc-300">Kayıpsız MP4 Kayıt</p>
+                  {recError && (
+                    <p className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-200">
+                      {recError}
+                    </p>
+                  )}
+
+                  {activeRecordingForHandle ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/50 bg-rose-500/10 p-2.5">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-white font-mono-tabular">
+                          {activeRecordingForHandle.status === 'paused' ? 'DURAKLATILDI' : 'REC'}{' '}
+                          {formatDuration(activeRecordingForHandle.durationSec + liveTickSec)}
+                        </p>
+                        <p className="text-[10px] text-zinc-300 font-mono-tabular">
+                          {formatBytes(activeRecordingForHandle.fileSizeBytes)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {onPauseRecording && onResumeRecording && (
+                          <button
+                            type="button"
+                            disabled={recBusy}
+                            onClick={() => {
+                              setRecBusy(true);
+                              setRecError(null);
+                              const op =
+                                activeRecordingForHandle.status === 'paused'
+                                  ? onResumeRecording(activeRecordingForHandle.id)
+                                  : onPauseRecording(activeRecordingForHandle.id);
+                              void op
+                                .catch((err) =>
+                                  setRecError(err instanceof Error ? err.message : 'İşlem başarısız.')
+                                )
+                                .finally(() => setRecBusy(false));
+                            }}
+                            aria-label={
+                              activeRecordingForHandle.status === 'paused'
+                                ? 'Kayda devam et'
+                                : 'Kaydı duraklat'
+                            }
+                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/20 disabled:opacity-50"
+                          >
+                            {activeRecordingForHandle.status === 'paused' ? (
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                            ) : (
+                              <Pause className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={recBusy}
+                          onClick={() => {
+                            setRecBusy(true);
+                            setRecError(null);
+                            void onStopRecording(activeRecordingForHandle.id)
+                              .then((done) => {
+                                if (done && done.status === 'completed') setLastCompletedRec(done);
+                                else if (done?.errorMessage) setRecError(done.errorMessage);
+                              })
+                              .catch((err) =>
+                                setRecError(
+                                  err instanceof Error ? err.message : 'Kayıt durdurulamadı.'
+                                )
+                              )
+                              .finally(() => setRecBusy(false));
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-500 disabled:opacity-50"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          Durdur
+                        </button>
+                      </div>
+                    </div>
+                  ) : lastCompletedRec ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <CheckCircle2 className="h-4 w-4 text-sky-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Kayıt tamamlandı</p>
+                          <p className="text-[10px] font-mono-tabular text-zinc-300 truncate">
+                            {formatDuration(lastCompletedRec.durationSec)} ·{' '}
+                            {formatBytes(lastCompletedRec.fileSizeBytes)}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {onOpenRecordingDownload && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenRecordingDownload(lastCompletedRec)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-sky-400 px-2.5 py-1.5 text-[11px] font-bold text-black"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            İndir
+                          </button>
+                        )}
+                        {onOpenRecordingsArchive && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              destroyEngines();
+                              onClose();
+                              onOpenRecordingsArchive();
+                            }}
+                            aria-label="Kayıtlarım"
+                            className="rounded-lg bg-white/10 p-1.5 text-white"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : isLiveNow ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={recBusy || !current.streamAvailable}
+                        onClick={() => {
+                          setRecBusy(true);
+                          setRecError(null);
+                          setLastCompletedRec(null);
+                          void onStartRecording(current.handle, recordQuality, keepPermanent)
+                            .then((started) => {
+                              if (!started) setRecError('Kayıt başlatılamadı.');
+                            })
+                            .catch((err) =>
+                              setRecError(
+                                err instanceof Error ? err.message : 'Kayıt başlatılamadı.'
+                              )
+                            )
+                            .finally(() => setRecBusy(false));
+                        }}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-rose-600 py-2.5 text-xs font-bold text-white hover:bg-rose-500 disabled:opacity-40"
+                      >
+                        <Radio className="h-3.5 w-3.5" />
+                        {recBusy ? 'Başlatılıyor…' : 'Kaydı Başlat'}
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-pressed={keepPermanent}
+                        onClick={() => setKeepPermanent((prev) => !prev)}
+                        className={`rounded-xl border px-2.5 py-2.5 text-[11px] font-semibold shrink-0 ${
+                          keepPermanent
+                            ? 'border-sky-400/60 bg-sky-400/15 text-sky-200'
+                            : 'border-white/[0.12] bg-white/[0.05] text-zinc-300'
+                        }`}
+                      >
+                        {keepPermanent ? 'Kalıcı' : '24s'}
+                      </button>
+
+                      <select
+                        value={recordQuality}
+                        onChange={(e) => setRecordQuality(e.target.value as RecordingQualityPref)}
+                        aria-label="Kayıt kalitesi"
+                        className="rounded-xl border border-white/[0.12] bg-black px-2 py-2.5 text-[11px] font-semibold text-white shrink-0"
+                      >
+                        <option value="auto">Oto</option>
+                        <option value="origin">Orijinal</option>
+                        <option value="1080p">1080p</option>
+                        <option value="720p">720p</option>
+                      </select>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-zinc-500">Yayın sona erdiğinden kayıt başlatılamaz.</p>
+                  )}
+                </div>
+              )}
+
+              <a
+                href={safeLiveUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-white py-2.5 text-xs font-bold text-black hover:bg-zinc-200 transition-colors"
+              >
+                {isLiveNow ? 'TikTok’ta Canlı Yayını Aç' : 'TikTok Profilini Aç'}
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
           </div>
         )}
       </div>

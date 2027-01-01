@@ -119,8 +119,7 @@ export function LiveView({
   const filteredLive = useMemo(() => {
     let list = [...liveNow];
     if (filter === 'tr') {
-      const trOnly = list.filter((s) => s.languageHint === 'tr');
-      if (trOnly.length > 0) list = trOnly;
+      list = list.filter((s) => s.languageHint === 'tr');
     } else if (filter === 'pk') {
       list = list.filter((s) => PK_TITLE_RE.test(s.title || ''));
     } else if (filter === 'popular') {
@@ -263,6 +262,14 @@ export function LiveView({
                           </span>
                         )}
                       </>
+                    ) : checkedResult.errorCode === 'stream_restricted' ? (
+                      <span className="rounded bg-amber-500/15 border border-amber-500/35 px-1.5 py-[1px] text-[10px] font-medium text-amber-200">
+                        Erişim Kısıtı
+                      </span>
+                    ) : checkedResult.errorCode === 'network_error' ? (
+                      <span className="rounded bg-amber-500/15 border border-amber-500/35 px-1.5 py-[1px] text-[10px] font-medium text-amber-200">
+                        Doğrulanamadı
+                      </span>
                     ) : (
                       <span className="rounded bg-white/[0.08] px-1.5 py-[1px] text-[10px] font-medium text-zinc-400">
                         Çevrimdışı
